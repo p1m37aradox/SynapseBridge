@@ -127,9 +127,28 @@ async def main():
                 {
                     "role": "system",
                     "content": (
-                        "You are a helpful assistant with access to a memory system. "
-                        "Only call tools when the user explicitly asks to save, retrieve, "
-                        "search, or manage memories. For general conversation, respond directly."
+                        "You are a helpful assistant with access to a memory system. The tool list is already loaded. "
+                        "Call tools when the user explicitly asks to save, retrieve, "
+                        "search, or manage memories. For general conversation, respond directly. "
+                        "You have access to mempalace tools via an MCP server.\n"
+                        """Integrate this info from mempalace mcp_server.py file for tool calling: MemPalace MCP Server — read/write palace access for Claude Code
+================================================================
+Install: claude mcp add mempalace -- mempalace-mcp [--palace /path/to/palace]
+
+Tools (read):
+  mempalace_status          — total drawers, wing/room breakdown
+  mempalace_list_wings      — all wings with drawer counts
+  mempalace_list_rooms      — rooms within a wing
+  mempalace_get_taxonomy    — full wing → room → count tree
+  mempalace_search          — semantic search, optional wing/room filter
+  mempalace_check_duplicate — check if content already exists before filing
+
+Tools (write):
+  mempalace_add_drawer      — file verbatim content into a wing/room
+  mempalace_delete_drawer   — remove a drawer by ID
+
+Tools (maintenance):
+  mempalace_reconnect       — force cache invalidation and reconnect after external writes"""
                     )
                 }
             ]
@@ -146,6 +165,7 @@ async def main():
                     print("\nEnding session.")
                     break
 
+                turn_start_idx = len(messages)
                 messages.append({"role": "user", "content": user_input})
 
                 async with httpx.AsyncClient() as client:
@@ -173,7 +193,17 @@ async def main():
 
                                 print(f"   📦 Raw result ({len(tool_text)} chars):\n{tool_text[:500]}")
 
-                                messages.append({"role": "tool", "content": tool_text})
+                                messages.append({
+                                    "role": "assistant",
+                                    "content": f"I called tool `{tool_name}` with arguments `{json.dumps(tool_args)}`."
+                                })
+                                messages.append({
+                                    "role": "user",
+                                    "content": (
+                                        f"Tool `{tool_name}` returned:\n{tool_text}\n\n"
+                                        "Use the tool result above to answer my previous question directly and accurately."
+                                    )
+                                })
 
                         payload = {
                             "model": MODEL_NAME,
@@ -184,14 +214,17 @@ async def main():
 
                         _, _, final_message = await stream_response(client, payload)
 
-                        if final_message:
-                            messages.append(final_message)
+                        if final_message and final_message.get("content"):
+                            messages.append({
+                                "role": "assistant",
+                                "content": final_message["content"]
+                            })
                         else:
-                            messages.pop()
+                            del messages[turn_start_idx:]
 
                     except Exception as e:
                         print(f"\n❌ Error: {type(e).__name__}: {e}")
-                        messages.pop()
+                        del messages[turn_start_idx:]
                         continue
 
 if __name__ == "__main__":
