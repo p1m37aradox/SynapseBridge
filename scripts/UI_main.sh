@@ -44,8 +44,9 @@ tmux send-keys -t $SESSION:1 "cd-bridge" C-m
 # 6. OLLAMA
 tmux new-window -t $SESSION -n 'OLLAMA'
 tmux send-keys -t $SESSION:2 "sb-deb" C-m
-tmux send-keys -t $SESSION:2 "sb-init" C-m
-tmux send-keys -t $SESSION:2 "ollama serve &" C-m
+sleep 2
+OLLAMA_ENV="OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_KEEP_ALIVE=-1"
+tmux send-keys -t $SESSION:2 "$OLLAMA_ENV ollama serve" C-m
 
 # 7. EXIT
 tmux new-window -t $SESSION -n 'EXIT'
