@@ -1,22 +1,292 @@
 import asyncio
 import httpx
 import json
+import os
+import subprocess
 import time
+from pathlib import Path
 from mcp import ClientSession
 from mcp.client.stdio import stdio_client, StdioServerParameters
 import logging
-logging.basicConfig(level=logging.DEBUG)
+
+# Keep httpx/httpcore quiet while preserving errors
+logging.basicConfig(level=logging.WARNING)
+os.environ.setdefault("ORT_LOG_SEVERITY_LEVEL", "3")
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
-MODEL_NAME = "qwen3.5:0.8b"
+##MODEL_NAME = "qwen3.5:0.8b"
+MODEL_NAME = "qwen3.5:2b"
+MAX_TOOL_STEPS = 4
+DEFAULT_BROWSE_ROOT = (
+    "/mnt/SynapseBridge" if os.path.isdir("/mnt/SynapseBridge") else os.getcwd()
+)
+PALACE_PATH = os.environ.get("MEMPALACE_PALACE", "/mnt/SynapseBridge/palace")
+
+# Autosave / PreCompact tuning
+AUTOLOAD_ON_START = True
+AUTOSAVE_ON_STOP = True
+PRECOMPACT_MAX_MESSAGES = 8
+PRECOMPACT_MAX_CHARS = 6000
+num_batch = 256
+
+# Optional external hook scripts (only executed if executable file exists)
+SAVE_HOOK_SCRIPT = os.environ.get(
+    "MEMPAL_SAVE_HOOK", "/path/to/mempalace/hooks/mempal_save_hook.sh"
+)
+PRECOMPACT_HOOK_SCRIPT = os.environ.get(
+    "MEMPAL_PRECOMPACT_HOOK", "/path/to/mempalace/hooks/mempal_precompact_hook.sh"
+)
 
 MEMORY_KEYWORDS = {
     "remember", "save", "store", "recall", "forget", "search",
-    "memory", "memories", "memorize", "retrieve", "find", "lookup"
+    "memory", "memories", "memorize", "retrieve", "find", "lookup",
+    "diary", "note", "notes", "journal", "wake", "status"
 }
 
-def needs_tools(text):
-    return any(word in text.lower() for word in MEMORY_KEYWORDS)
+DIRECTORY_KEYWORDS = {
+    "file", "files", "folder", "folders", "directory", "directories",
+    "dir", "ls", "tree", "path", "scripts", "repo"
+}
+
+NO_TOOL_PHRASES = {
+    "do not execute", "don't execute", "do not run", "don't run",
+    "do not call", "don't call", "do not use", "don't use",
+    "skip tools", "skip tool", "no tools", "no tool"
+}
+
+
+def normalize_diary_write_args(tool_args: dict, fallback_text: str = "") -> dict:
+    """Ensure mempalace_diary_write always has agent_name, topic, and non-empty entry."""
+    args = dict(tool_args or {})
+    args.setdefault("agent_name", "synapse_bridge_qwen")
+    args.setdefault("topic", "agent_note")
+
+    entry_val = args.get("entry")
+    if not isinstance(entry_val, str) or not entry_val.strip():
+        for alias in ("content", "note", "text", "message", "summary"):
+            alias_val = args.pop(alias, None)
+            if isinstance(alias_val, str) and alias_val.strip():
+                entry_val = alias_val.strip()
+                break
+            if alias_val is not None and not isinstance(alias_val, str):
+                entry_val = json.dumps(alias_val)
+                break
+
+    if not isinstance(entry_val, str) or not entry_val.strip():
+        entry_val = (
+            f"Session note: {fallback_text.strip()[:500]}"
+            if fallback_text and fallback_text.strip()
+            else "Session checkpoint note."
+        )
+
+    args["entry"] = entry_val.strip()
+    return args
+
+
+def run_hook_script(script_path: str, event_name: str, payload: dict):
+    """Run an optional shell hook if present on disk without breaking the session."""
+    if not script_path or not os.path.isfile(script_path) or not os.access(script_path, os.X_OK):
+        return
+    try:
+        env = os.environ.copy()
+        env["MEMPALACE_PALACE"] = PALACE_PATH
+        env["SYNAPSE_HOOK_EVENT"] = event_name
+        subprocess.run(
+            [script_path],
+            input=json.dumps(payload),
+            text=True,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+        print(f"🪝 Hook [{event_name}] executed: {script_path}")
+    except Exception as e:
+        print(f"⚠️  Hook [{event_name}] skipped/failed: {e}")
+
+
+def extract_tool_text(tool_result) -> str:
+    if hasattr(tool_result, "content") and tool_result.content:
+        if isinstance(tool_result.content, list):
+            return "\n".join(
+                getattr(item, "text", str(item)) for item in tool_result.content
+            )
+        return getattr(tool_result.content, "text", str(tool_result.content))
+    return ""
+
+
+async def autoload_mempalace(session: ClientSession, valid_mcp_names: set) -> str:
+    """Autoload palace status and recent diary entries at session start."""
+    chunks = []
+    if "mempalace_status" in valid_mcp_names:
+        try:
+            res = await session.call_tool(name="mempalace_status", arguments={})
+            txt = extract_tool_text(res).strip()
+            if txt:
+                chunks.append(f"[Palace Status]\n{txt[:1000]}")
+        except Exception as e:
+            chunks.append(f"[Palace Status unavailable: {e}]")
+
+    if "mempalace_diary_read" in valid_mcp_names:
+        try:
+            res = await session.call_tool(
+                name="mempalace_diary_read",
+                arguments={"agent_name": "synapse_bridge_qwen"},
+            )
+            txt = extract_tool_text(res).strip()
+            if txt:
+                chunks.append(f"[Recent Diary]\n{txt[:1500]}")
+        except Exception as e:
+            chunks.append(f"[Diary read unavailable: {e}]")
+
+    return "\n\n".join(chunks)
+
+
+def build_compact_summary(messages: list, keep_last: int = 4) -> tuple[str, list]:
+    """Summarize older messages into a compact note and return (summary_text, trimmed_messages)."""
+    system_msg = messages[0]
+    conversation = messages[1:]
+    if len(conversation) <= keep_last:
+        return "", messages
+
+    older = conversation[:-keep_last]
+    recent = conversation[-keep_last:]
+
+    lines = []
+    for m in older:
+        role = m.get("role", "user")
+        content = " ".join(str(m.get("content", "")).split())
+        lines.append(f"{role}: {content[:240]}")
+
+    summary_text = " | ".join(lines)[-1800:]
+    compacted_notice = {
+        "role": "system",
+        "content": f"[PreCompact Checkpoint Summary]: {summary_text}"
+    }
+    return summary_text, [system_msg, compacted_notice] + recent
+
+
+async def autosave_checkpoint(
+    session: ClientSession,
+    valid_mcp_names: set,
+    messages: list,
+    reason: str,
+):
+    """Save session/compaction state via MemPalace diary tool and optional hook."""
+    non_system = [m for m in messages if m.get("role") != "system"]
+    if not non_system:
+        return
+
+    compact_lines = []
+    for m in non_system[-8:]:
+        role = m.get("role", "user")
+        txt = " ".join(str(m.get("content", "")).split())
+        compact_lines.append(f"{role}={txt[:180]}")
+    entry_text = f"[{reason}] " + " || ".join(compact_lines)
+    entry_text = entry_text[:1500]
+
+    hook_event = "PreCompact" if reason == "precompact" else "Stop"
+    hook_script = PRECOMPACT_HOOK_SCRIPT if reason == "precompact" else SAVE_HOOK_SCRIPT
+    run_hook_script(hook_script, hook_event, {"reason": reason, "entry": entry_text})
+
+    if "mempalace_diary_write" in valid_mcp_names:
+        try:
+            diary_args = normalize_diary_write_args(
+                {
+                    "agent_name": "synapse_bridge_qwen",
+                    "topic": f"session_{reason}",
+                    "entry": entry_text,
+                },
+                fallback_text=entry_text,
+            )
+            await session.call_tool(
+                name="mempalace_diary_write",
+                arguments=diary_args,
+            )
+            print(f"💾 Autosaved [{reason}] to MemPalace diary.")
+        except Exception as e:
+            print(f"⚠️  Autosave [{reason}] failed: {e}")
+
+
+def list_local_files(path: str = None, max_depth: int = 2) -> str:
+    """List local files and folders under a directory."""
+    raw_path = path.strip() if isinstance(path, str) and path.strip() else DEFAULT_BROWSE_ROOT
+    target = Path(os.path.expanduser(raw_path)).resolve()
+
+    if not target.exists():
+        return json.dumps({"error": f"Path not found: {target}"})
+    if not target.is_dir():
+        return json.dumps({
+            "path": str(target),
+            "type": "file",
+            "size_bytes": target.stat().st_size,
+        })
+
+    depth_limit = max(1, min(int(max_depth or 2), 3))
+    base_parts = len(target.parts)
+    entries = []
+
+    for root, dirs, files in os.walk(target):
+        root_path = Path(root)
+        current_depth = len(root_path.parts) - base_parts
+        if current_depth >= depth_limit:
+            dirs[:] = []
+            continue
+
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in {".git", "__pycache__", "venv", ".venv", "node_modules"}
+        )
+        for d in dirs:
+            entries.append({
+                "type": "dir",
+                "path": str((root_path / d).relative_to(target)),
+            })
+        for f in sorted(files):
+            fp = root_path / f
+            try:
+                size = fp.stat().st_size
+            except OSError:
+                size = None
+            entries.append({
+                "type": "file",
+                "path": str(fp.relative_to(target)),
+                "size_bytes": size,
+            })
+
+        if len(entries) >= 150:
+            break
+
+    return json.dumps({
+        "root": str(target),
+        "truncated": len(entries) >= 150,
+        "entries": entries[:150],
+    }, indent=2)
+
+
+def needs_tools(text: str) -> bool:
+    lowered = text.lower()
+    if any(phrase in lowered for phrase in NO_TOOL_PHRASES):
+        return False
+    return any(word in lowered for word in MEMORY_KEYWORDS) or any(
+        word in lowered for word in DIRECTORY_KEYWORDS
+    )
+
+
+def build_tool_index(tools_response) -> str:
+    lines = []
+    for tool in getattr(tools_response, "tools", []) or []:
+        desc = (tool.description or "").splitlines()[0]
+        schema = getattr(tool, "inputSchema", {}) or {}
+        props = list((schema.get("properties") or {}).keys())
+        required = set(schema.get("required") or [])
+        args_sig = ", ".join(f"{k}{'*' if k in required else ''}" for k in props)
+        lines.append(f"- {tool.name}({args_sig}): {desc}")
+
+    lines.append(
+        f"- list_local_files(path, max_depth): List files/folders on device (default root: {DEFAULT_BROWSE_ROOT})."
+    )
+    return "\n".join(lines)
+
 
 async def stream_response(client, payload):
     full_thinking = ""
@@ -63,32 +333,52 @@ async def stream_response(client, payload):
 
     return full_thinking, full_content, final_message
 
-async def route_tool(client, user_input, tools_response):
-    tool_index = "\n".join(
-        f"- {tool.name}: {(tool.description or '').splitlines()[0]}"
-        for tool in tools_response.tools
-    )
+
+async def route_tool(client, user_input, tool_index, step_history=None):
+    history_block = ""
+    if step_history:
+        history_block = "\nTools already executed in this turn:\n" + "\n".join(
+            f"- {h['tool']}({json.dumps(h['args'])}) -> {h['result'][:600]}"
+            for h in step_history
+        )
 
     router_messages = [
         {
             "role": "system",
             "content": (
-                "You are a tool router. Given a user request and a list of available tools, "
-                "respond ONLY with a JSON object like:\n"
-                '{"tool": "tool_name", "args": {"key": "value"}}\n'
-                "If no tool is needed, respond with: {\"tool\": null}\n"
-                "Do not explain. Do not add any other text."
+                "You are a multi-step tool router. Select the NEXT single tool to call, or null if all required tool calls are done.\n"
+                "Respond ONLY with valid JSON: {\"tool\": \"tool_name\", \"args\": {\"key\": \"value\"}} or {\"tool\": null}.\n"
+                "CRITICAL RULES:\n"
+                "1. READ BEFORE WRITE: Never call a write/diary/add tool with unverified file names or folder contents. "
+                "If the user asks to save/write info about local files or directories, you MUST call `list_local_files` FIRST.\n"
+                "2. Once `list_local_files` has returned the actual files in 'Tools already executed in this turn', "
+                "THEN call the write/diary tool using those exact verified file names.\n"
+                "3. For `mempalace_diary_write`, ALWAYS include `agent_name`, `topic`, and non-empty `entry` "
+                "(do not use `content` or `note` instead of `entry`).\n"
+                "4. When all needed tools have executed, return {\"tool\": null}.\n"
+                "5. Output JSON only. No markdown, no explanations."
             )
         },
         {
             "role": "user",
-            "content": f"Available tools:\n{tool_index}\n\nUser request: {user_input}"
+            "content": (
+                f"Available tools (* = required arg):\n{tool_index}"
+                f"{history_block}\n\n"
+                f"User request: {user_input}"
+            )
         }
     ]
 
     resp = await client.post(
         OLLAMA_URL,
-        json={"model": MODEL_NAME, "messages": router_messages, "stream": False, "think": False},
+        json={
+            "model": MODEL_NAME,
+            "messages": router_messages,
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "options": {"temperature": 0.1, "num_ctx": 8192}
+        },
         timeout=300.0
     )
     result = resp.json()
@@ -98,18 +388,25 @@ async def route_tool(client, user_input, tools_response):
         clean = content.replace("```json", "").replace("```", "").strip()
         parsed = json.loads(clean)
         tool_name = parsed.get("tool")
-        tool_args = parsed.get("args", {})
+        tool_args = parsed.get("args", {}) or {}
         if tool_name:
+            if tool_name == "mempalace_diary_write":
+                tool_args = normalize_diary_write_args(tool_args, fallback_text=user_input)
             return tool_name, tool_args
     except Exception:
         pass
 
     return None, None
 
+
 async def main():
+    mcp_env = os.environ.copy()
+    mcp_env["MEMPALACE_PALACE"] = PALACE_PATH
+
     server_params = StdioServerParameters(
         command="python",
-        args=["-m", "mempalace.mcp_server"]
+        args=["-m", "mempalace.mcp_server"],
+        env=mcp_env,
     )
 
     print("Launching MemPalace MCP via stdio...")
@@ -120,112 +417,161 @@ async def main():
             print("Connected to MemPalace!")
 
             tools_response = await session.list_tools()
-            print(f"Loaded {len(tools_response.tools)} MemPalace tools.")
+            valid_mcp_names = {t.name for t in getattr(tools_response, "tools", []) or []}
+            tool_index = build_tool_index(tools_response)
+            print(f"Loaded {len(valid_mcp_names)} MemPalace tools + 1 local tool.")
+
+            system_content = (
+                "# MISSION\n"
+                "You are the Synapse Bridge Agent. Your memory engine is MemPalace.\n"
+                "Tool requests are not general conversations.\n"
+                "For general conversation, respond directly.\n"
+                f"- Current Browse Root: {DEFAULT_BROWSE_ROOT}\n"
+                f"- Current Palace Path: {PALACE_PATH}\n"
+                "- System: Termux/Debian Proot\n"
+                "- RULE: When using tools, never fabricate file names, directory contents, or memory records. "
+                "Base your answers made with tools strictly on the tool outputs provided in the conversation."
+            )
+
+            if AUTOLOAD_ON_START:
+                print("📥 Autoloading MemPalace context...")
+                loaded_ctx = await autoload_mempalace(session, valid_mcp_names)
+                if loaded_ctx:
+                    system_content += f"\n\n# AUTLOADED CONTEXT\n{loaded_ctx}"
+                    print("✅ Autoload complete.")
+
+            messages = [{"role": "system", "content": system_content}]
             print("\n--- Chat Session Started (Type 'exit' to quit) ---")
 
-            messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a helpful assistant with access to a memory system. The tool list is already loaded. "
-                        "Call tools when the user explicitly asks to save, retrieve, "
-                        "search, or manage memories. For general conversation, respond directly. "
-                        "You have access to mempalace tools via an MCP server.\n"
-                        """Integrate this info from mempalace mcp_server.py file for tool calling: MemPalace MCP Server — read/write palace access for Claude Code
-================================================================
-Install: claude mcp add mempalace -- mempalace-mcp [--palace /path/to/palace]
-
-Tools (read):
-  mempalace_status          — total drawers, wing/room breakdown
-  mempalace_list_wings      — all wings with drawer counts
-  mempalace_list_rooms      — rooms within a wing
-  mempalace_get_taxonomy    — full wing → room → count tree
-  mempalace_search          — semantic search, optional wing/room filter
-  mempalace_check_duplicate — check if content already exists before filing
-
-Tools (write):
-  mempalace_add_drawer      — file verbatim content into a wing/room
-  mempalace_delete_drawer   — remove a drawer by ID
-
-Tools (maintenance):
-  mempalace_reconnect       — force cache invalidation and reconnect after external writes"""
-                    )
-                }
-            ]
-
-            while True:
-                try:
-                    user_input = input("\nYou: ")
-                    if user_input.strip().lower() == "exit":
-                        print("Ending session.")
-                        break
-                    if not user_input.strip():
-                        continue
-                except (KeyboardInterrupt, EOFError):
-                    print("\nEnding session.")
-                    break
-
-                turn_start_idx = len(messages)
-                messages.append({"role": "user", "content": user_input})
-
-                async with httpx.AsyncClient() as client:
+            try:
+                while True:
                     try:
-                        if needs_tools(user_input):
-                            print("\n🔍 Routing to tool...")
-                            tool_name, tool_args = await route_tool(client, user_input, tools_response)
+                        user_input = input("\nYou: ")
+                        if user_input.strip().lower() == "exit":
+                            print("Ending session.")
+                            break
+                        if not user_input.strip():
+                            continue
+                    except (KeyboardInterrupt, EOFError):
+                        print("\nEnding session.")
+                        break
 
-                            if tool_name:
-                                print(f"\n⚙️  [MemPalace]: {tool_name}...")
-                                print(f"   Args: {json.dumps(tool_args, indent=2)}")
+                    turn_start_idx = len(messages)
+                    messages.append({"role": "user", "content": user_input})
 
-                                t_start = time.time()
-                                tool_result = await session.call_tool(name=tool_name, arguments=tool_args)
-                                elapsed = time.time() - t_start
+                    async with httpx.AsyncClient() as client:
+                        try:
+                            step_history = []
+                            if needs_tools(user_input):
+                                for step in range(MAX_TOOL_STEPS):
+                                    print(f"\n🔍 Routing tool (step {step + 1}/{MAX_TOOL_STEPS})...")
+                                    tool_name, tool_args = await route_tool(
+                                        client, user_input, tool_index, step_history=step_history
+                                    )
 
-                                print(f"   ✅ Completed in {elapsed:.2f}s")
+                                    if not tool_name:
+                                        break
 
-                                tool_text = "Tool executed successfully."
-                                if hasattr(tool_result, 'content') and tool_result.content:
-                                    if isinstance(tool_result.content, list):
-                                        tool_text = getattr(tool_result.content[0], 'text', str(tool_result.content[0]))
+                                    if tool_name == "mempalace_diary_write":
+                                        context_hint = (
+                                            " | ".join(h["result"][:300] for h in step_history)
+                                            if step_history
+                                            else user_input
+                                        )
+                                        tool_args = normalize_diary_write_args(
+                                            tool_args, fallback_text=context_hint
+                                        )
+
+                                    # Prevent duplicate identical calls in a loop
+                                    if any(
+                                        h["tool"] == tool_name and h["args"] == tool_args
+                                        for h in step_history
+                                    ):
+                                        print(f"   ⏭️  Skipping duplicate call to {tool_name}")
+                                        break
+
+                                    print(f"\n⚙️  [Tool]: {tool_name}...")
+                                    print(f"   Args: {json.dumps(tool_args, indent=2)}")
+
+                                    t_start = time.time()
+                                    if tool_name == "list_local_files":
+                                        tool_text = list_local_files(
+                                            path=tool_args.get("path"),
+                                            max_depth=tool_args.get("max_depth", 2),
+                                        )
+                                    elif tool_name in valid_mcp_names:
+                                        tool_result = await session.call_tool(
+                                            name=tool_name, arguments=tool_args
+                                        )
+                                        tool_text = extract_tool_text(tool_result) or "Tool executed successfully."
                                     else:
-                                        tool_text = getattr(tool_result.content, 'text', str(tool_result.content))
+                                        print(f"\n⚠️  Ignoring unknown routed tool: {tool_name}")
+                                        break
 
-                                print(f"   📦 Raw result ({len(tool_text)} chars):\n{tool_text[:500]}")
+                                    elapsed = time.time() - t_start
+                                    print(f"   ✅ Completed in {elapsed:.2f}s")
+                                    print(f"   📦 Raw result ({len(tool_text)} chars):\n{tool_text[:500]}")
 
+                                    step_history.append({
+                                        "tool": tool_name,
+                                        "args": tool_args,
+                                        "result": tool_text,
+                                    })
+
+                                if step_history:
+                                    combined_results = "\n\n".join(
+                                        f"### Step {i+1}: `{h['tool']}` (args: {json.dumps(h['args'])})\n{h['result']}"
+                                        for i, h in enumerate(step_history)
+                                    )
+                                    messages.append({
+                                        "role": "assistant",
+                                        "content": "Executed tools: " + ", ".join(h["tool"] for h in step_history)
+                                    })
+                                    messages.append({
+                                        "role": "user",
+                                        "content": (
+                                            f"Tool execution log:\n{combined_results}\n\n"
+                                            "Summarize what was done and answer my request accurately using only the results above."
+                                        )
+                                    })
+
+                            payload = {
+                                "model": MODEL_NAME,
+                                "messages": messages,
+                                "stream": True,
+                                "think": True,
+                                "options": {"num_ctx": 8192}
+                            }
+
+                            _, _, final_message = await stream_response(client, payload)
+
+                            if final_message and final_message.get("content"):
                                 messages.append({
                                     "role": "assistant",
-                                    "content": f"I called tool `{tool_name}` with arguments `{json.dumps(tool_args)}`."
+                                    "content": final_message["content"]
                                 })
-                                messages.append({
-                                    "role": "user",
-                                    "content": (
-                                        f"Tool `{tool_name}` returned:\n{tool_text}\n\n"
-                                        "Use the tool result above to answer my previous question directly and accurately."
-                                    )
-                                })
+                            else:
+                                del messages[turn_start_idx:]
 
-                        payload = {
-                            "model": MODEL_NAME,
-                            "messages": messages,
-                            "stream": True,
-                            "think": True
-                        }
+                            # PreCompact check: save state and trim old turns if context grows too large
+                            total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+                            if len(messages) > PRECOMPACT_MAX_MESSAGES or total_chars > PRECOMPACT_MAX_CHARS:
+                                print("\n🗜️  PreCompact threshold reached—autosaving before compaction...")
+                                await autosave_checkpoint(
+                                    session, valid_mcp_names, messages, reason="precompact"
+                                )
+                                _, messages = build_compact_summary(messages, keep_last=4)
 
-                        _, _, final_message = await stream_response(client, payload)
-
-                        if final_message and final_message.get("content"):
-                            messages.append({
-                                "role": "assistant",
-                                "content": final_message["content"]
-                            })
-                        else:
+                        except Exception as e:
+                            print(f"\n❌ Error: {type(e).__name__}: {e}")
                             del messages[turn_start_idx:]
+                            continue
+            finally:
+                if AUTOSAVE_ON_STOP:
+                    await autosave_checkpoint(
+                        session, valid_mcp_names, messages, reason="stop"
+                    )
 
-                    except Exception as e:
-                        print(f"\n❌ Error: {type(e).__name__}: {e}")
-                        del messages[turn_start_idx:]
-                        continue
 
 if __name__ == "__main__":
     asyncio.run(main())
