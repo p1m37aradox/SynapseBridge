@@ -14,20 +14,34 @@ logging.basicConfig(level=logging.WARNING)
 os.environ.setdefault("ORT_LOG_SEVERITY_LEVEL", "3")
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
-##MODEL_NAME = "qwen3.5:0.8b"
-MODEL_NAME = "qwen3.5:2b"
+MODEL_NAME = "qwen3.5:0.8b"
+##MODEL_NAME = "qwen3.5:2b"
 MAX_TOOL_STEPS = 4
 DEFAULT_BROWSE_ROOT = (
     "/mnt/SynapseBridge" if os.path.isdir("/mnt/SynapseBridge") else os.getcwd()
 )
 PALACE_PATH = os.environ.get("MEMPALACE_PALACE", "/mnt/SynapseBridge/palace")
 
-# Autosave / PreCompact tuning
+# Autosave / PreCompact tuning (~75% of num_ctx budget)
 AUTOLOAD_ON_START = True
 AUTOSAVE_ON_STOP = True
 PRECOMPACT_MAX_MESSAGES = 8
 PRECOMPACT_MAX_CHARS = 6000
+PRECOMPACT_CTX_RATIO = 0.75
+
+# Directory output cap + full listing file
+MAX_PREVIEW_ENTRIES = 25
+FULL_LISTING_PATH = Path("/tmp/synapse_last_dir_listing.json")
+
+# Model & Generation Tuning
+stream = True
+think = False
+keep_alive = -1
+num_ctx = 4096
 num_batch = 256
+num_predict = 512
+temperature = 0.2
+top_p = 0.8
 
 # Optional external hook scripts (only executed if executable file exists)
 SAVE_HOOK_SCRIPT = os.environ.get(
@@ -53,6 +67,12 @@ NO_TOOL_PHRASES = {
     "do not call", "don't call", "do not use", "don't use",
     "skip tools", "skip tool", "no tools", "no tool"
 }
+
+
+def estimate_messages_tokens(messages: list) -> int:
+    """Rough token estimate (~4 chars/token + per-message framing overhead)."""
+    total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+    return (total_chars // 4) + (len(messages) * 12)
 
 
 def normalize_diary_write_args(tool_args: dict, fallback_text: str = "") -> dict:
@@ -122,7 +142,7 @@ async def autoload_mempalace(session: ClientSession, valid_mcp_names: set) -> st
             res = await session.call_tool(name="mempalace_status", arguments={})
             txt = extract_tool_text(res).strip()
             if txt:
-                chunks.append(f"[Palace Status]\n{txt[:1000]}")
+                chunks.append(f"[Palace Status]\n{txt[:800]}")
         except Exception as e:
             chunks.append(f"[Palace Status unavailable: {e}]")
 
@@ -134,14 +154,14 @@ async def autoload_mempalace(session: ClientSession, valid_mcp_names: set) -> st
             )
             txt = extract_tool_text(res).strip()
             if txt:
-                chunks.append(f"[Recent Diary]\n{txt[:1500]}")
+                chunks.append(f"[Recent Diary]\n{txt[:1200]}")
         except Exception as e:
             chunks.append(f"[Diary read unavailable: {e}]")
 
     return "\n\n".join(chunks)
 
 
-def build_compact_summary(messages: list, keep_last: int = 4) -> tuple[str, list]:
+def build_compact_summary(messages: list, keep_last: int = 3) -> tuple[str, list]:
     """Summarize older messages into a compact note and return (summary_text, trimmed_messages)."""
     system_msg = messages[0]
     conversation = messages[1:]
@@ -155,9 +175,9 @@ def build_compact_summary(messages: list, keep_last: int = 4) -> tuple[str, list
     for m in older:
         role = m.get("role", "user")
         content = " ".join(str(m.get("content", "")).split())
-        lines.append(f"{role}: {content[:240]}")
+        lines.append(f"{role}: {content[:200]}")
 
-    summary_text = " | ".join(lines)[-1800:]
+    summary_text = " | ".join(lines)[-1400:]
     compacted_notice = {
         "role": "system",
         "content": f"[PreCompact Checkpoint Summary]: {summary_text}"
@@ -177,12 +197,12 @@ async def autosave_checkpoint(
         return
 
     compact_lines = []
-    for m in non_system[-8:]:
+    for m in non_system[-6:]:
         role = m.get("role", "user")
         txt = " ".join(str(m.get("content", "")).split())
-        compact_lines.append(f"{role}={txt[:180]}")
+        compact_lines.append(f"{role}={txt[:160]}")
     entry_text = f"[{reason}] " + " || ".join(compact_lines)
-    entry_text = entry_text[:1500]
+    entry_text = entry_text[:1400]
 
     hook_event = "PreCompact" if reason == "precompact" else "Stop"
     hook_script = PRECOMPACT_HOOK_SCRIPT if reason == "precompact" else SAVE_HOOK_SCRIPT
@@ -208,7 +228,7 @@ async def autosave_checkpoint(
 
 
 def list_local_files(path: str = None, max_depth: int = 2) -> str:
-    """List local files and folders under a directory."""
+    """List local files and folders with preview cap + full listing saved to disk."""
     raw_path = path.strip() if isinstance(path, str) and path.strip() else DEFAULT_BROWSE_ROOT
     target = Path(os.path.expanduser(raw_path)).resolve()
 
@@ -253,14 +273,39 @@ def list_local_files(path: str = None, max_depth: int = 2) -> str:
                 "size_bytes": size,
             })
 
-        if len(entries) >= 150:
-            break
+    total_count = len(entries)
+    preview = entries[:MAX_PREVIEW_ENTRIES]
+    saved_path = None
 
-    return json.dumps({
-        "root": str(target),
-        "truncated": len(entries) >= 150,
-        "entries": entries[:150],
-    }, indent=2)
+    if total_count > MAX_PREVIEW_ENTRIES:
+        try:
+            FULL_LISTING_PATH.parent.mkdir(parents=True, exist_ok=True)
+            FULL_LISTING_PATH.write_text(
+                json.dumps(
+                    {
+                        "root": str(target),
+                        "total_count": total_count,
+                        "entries": entries,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            saved_path = str(FULL_LISTING_PATH)
+        except OSError:
+            saved_path = None
+
+    return json.dumps(
+        {
+            "root": str(target),
+            "total_count": total_count,
+            "preview_count": len(preview),
+            "truncated": total_count > MAX_PREVIEW_ENTRIES,
+            "full_listing_file": saved_path,
+            "entries": preview,
+        },
+        indent=2,
+    )
 
 
 def needs_tools(text: str) -> bool:
@@ -283,7 +328,7 @@ def build_tool_index(tools_response) -> str:
         lines.append(f"- {tool.name}({args_sig}): {desc}")
 
     lines.append(
-        f"- list_local_files(path, max_depth): List files/folders on device (default root: {DEFAULT_BROWSE_ROOT})."
+        f"- list_local_files(path, max_depth): List files/folders (capped preview + total_count; full list saved to {FULL_LISTING_PATH})."
     )
     return "\n".join(lines)
 
@@ -338,7 +383,7 @@ async def route_tool(client, user_input, tool_index, step_history=None):
     history_block = ""
     if step_history:
         history_block = "\nTools already executed in this turn:\n" + "\n".join(
-            f"- {h['tool']}({json.dumps(h['args'])}) -> {h['result'][:600]}"
+            f"- {h['tool']}({json.dumps(h['args'])}) -> {h['result'][:500]}"
             for h in step_history
         )
 
@@ -357,6 +402,8 @@ async def route_tool(client, user_input, tool_index, step_history=None):
                 "(do not use `content` or `note` instead of `entry`).\n"
                 "4. When all needed tools have executed, return {\"tool\": null}.\n"
                 "5. Output JSON only. No markdown, no explanations."
+                "6. Current Browse Root: {DEFAULT_BROWSE_ROOT}\n"
+                "7. Current Palace Path: {PALACE_PATH}\n"
             )
         },
         {
@@ -376,10 +423,17 @@ async def route_tool(client, user_input, tool_index, step_history=None):
             "messages": router_messages,
             "stream": False,
             "think": False,
+            "keep_alive": keep_alive,
             "format": "json",
-            "options": {"temperature": 0.1, "num_ctx": 8192}
+            "options": {
+                "num_ctx": num_ctx,
+                "num_batch": num_batch,
+                "num_predict": 256,
+                "temperature": 0.1,
+                "top_p": top_p,
+            }
         },
-        timeout=300.0
+        timeout=500.0
     )
     result = resp.json()
     content = result.get("message", {}).get("content", "").strip()
@@ -424,13 +478,14 @@ async def main():
             system_content = (
                 "# MISSION\n"
                 "You are the Synapse Bridge Agent. Your memory engine is MemPalace.\n"
-                "Tool requests are not general conversations.\n"
-                "For general conversation, respond directly.\n"
+                "NEVER use /root/, always use /mnt/SynapseBridge/ as the root directory and starting directory"
+                "Be concise and direct.\n"
+                "Tool requests are not general conversations; when tools are not needed for the user prompt, respond directly.\n"
                 f"- Current Browse Root: {DEFAULT_BROWSE_ROOT}\n"
                 f"- Current Palace Path: {PALACE_PATH}\n"
                 "- System: Termux/Debian Proot\n"
-                "- RULE: When using tools, never fabricate file names, directory contents, or memory records. "
-                "Base your answers made with tools strictly on the tool outputs provided in the conversation."
+                "- RULE: When using tools, never fabricate file names, directory contents, or memory records. \n"
+                "Base answers made with tools strictly on the tool outputs provided in the conversation.\n"
             )
 
             if AUTOLOAD_ON_START:
@@ -464,6 +519,15 @@ async def main():
                             step_history = []
                             if needs_tools(user_input):
                                 for step in range(MAX_TOOL_STEPS):
+                                    # Harness-side ~75% context guard before adding more tool results
+                                    est_tokens = estimate_messages_tokens(messages)
+                                    if est_tokens >= int(num_ctx * PRECOMPACT_CTX_RATIO):
+                                        print(f"\n🗜️  Context at ~{est_tokens}/{num_ctx} tokens—checkpointing before tool step...")
+                                        await autosave_checkpoint(
+                                            session, valid_mcp_names, messages, reason="precompact"
+                                        )
+                                        _, messages = build_compact_summary(messages, keep_last=3)
+
                                     print(f"\n🔍 Routing tool (step {step + 1}/{MAX_TOOL_STEPS})...")
                                     tool_name, tool_args = await route_tool(
                                         client, user_input, tool_index, step_history=step_history
@@ -538,9 +602,16 @@ async def main():
                             payload = {
                                 "model": MODEL_NAME,
                                 "messages": messages,
-                                "stream": True,
-                                "think": True,
-                                "options": {"num_ctx": 8192}
+                                "stream": stream,
+                                "think": think,
+                                "keep_alive": keep_alive,
+                                "options": {
+                                    "num_ctx": num_ctx,
+                                    "num_batch": num_batch,
+                                    "num_predict": num_predict,
+                                    "temperature": temperature,
+                                    "top_p": top_p,
+                                }
                             }
 
                             _, _, final_message = await stream_response(client, payload)
@@ -553,14 +624,19 @@ async def main():
                             else:
                                 del messages[turn_start_idx:]
 
-                            # PreCompact check: save state and trim old turns if context grows too large
+                            # Harness PreCompact check: token ratio (~75% num_ctx), message count, or char cap
+                            est_tokens = estimate_messages_tokens(messages)
                             total_chars = sum(len(str(m.get("content", ""))) for m in messages)
-                            if len(messages) > PRECOMPACT_MAX_MESSAGES or total_chars > PRECOMPACT_MAX_CHARS:
+                            if (
+                                est_tokens >= int(num_ctx * PRECOMPACT_CTX_RATIO)
+                                or len(messages) > PRECOMPACT_MAX_MESSAGES
+                                or total_chars > PRECOMPACT_MAX_CHARS
+                            ):
                                 print("\n🗜️  PreCompact threshold reached—autosaving before compaction...")
                                 await autosave_checkpoint(
                                     session, valid_mcp_names, messages, reason="precompact"
                                 )
-                                _, messages = build_compact_summary(messages, keep_last=4)
+                                _, messages = build_compact_summary(messages, keep_last=3)
 
                         except Exception as e:
                             print(f"\n❌ Error: {type(e).__name__}: {e}")
