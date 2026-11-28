@@ -8,9 +8,10 @@ echo "🚀 Launching Synapse v0.1.6-beta Qwen+MemPalace Stack..."
 # 1. MCP
 tmux new-session -d -s $SESSION -n 'MCP'
 tmux send-keys -t $SESSION:0 "sb-deb" C-m
-sleep 2
+sleep 4
 tmux send-keys -t $SESSION:0 "sb-venv-activate" C-m
 sleep 1
+tmux send-keys -t $SESSION:0 "export ANONYMIZED_TELEMETRY=False CHROMA_TELEMETRY_IMPL=none POSTHOG_DISABLED=1" C-m
 tmux send-keys -t $SESSION:0 "sb-chat" C-m
 
 # 2. QWEN

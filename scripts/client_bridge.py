@@ -5,6 +5,9 @@ import os
 import subprocess
 import time
 from pathlib import Path
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+os.environ.setdefault("CHROMA_TELEMETRY_IMPL", "none")
+os.environ.setdefault("POSTHOG_DISABLED", "1")
 from mcp import ClientSession
 from mcp.client.stdio import stdio_client, StdioServerParameters
 import logging
@@ -14,20 +17,20 @@ logging.basicConfig(level=logging.WARNING)
 os.environ.setdefault("ORT_LOG_SEVERITY_LEVEL", "3")
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
-##MODEL_NAME = "qwen3.5:0.8b"
 MODEL_NAME = "qwen3.5:2b"
 MAX_TOOL_STEPS = 4
+MAX_AUTO_CONTINUES = 2
 DEFAULT_BROWSE_ROOT = (
     "/mnt/SynapseBridge" if os.path.isdir("/mnt/SynapseBridge") else os.getcwd()
 )
 PALACE_PATH = os.environ.get("MEMPALACE_PALACE", "/mnt/SynapseBridge/palace")
 
-# Autosave / PreCompact tuning (~75% of num_ctx budget)
+# Autosave / PreCompact tuning (earlier trigger to stay ahead of Termux/proot kills)
 AUTOLOAD_ON_START = True
 AUTOSAVE_ON_STOP = True
-PRECOMPACT_MAX_MESSAGES = 8
-PRECOMPACT_MAX_CHARS = 6000
-PRECOMPACT_CTX_RATIO = 0.75
+PRECOMPACT_MAX_MESSAGES = 6
+PRECOMPACT_MAX_CHARS = 3800
+PRECOMPACT_CTX_RATIO = 0.55
 
 # Directory output cap + full listing file
 MAX_PREVIEW_ENTRIES = 25
@@ -75,10 +78,35 @@ def estimate_messages_tokens(messages: list) -> int:
     return (total_chars // 4) + (len(messages) * 12)
 
 
+def should_precompact(messages: list) -> bool:
+    est_tokens = estimate_messages_tokens(messages)
+    total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+    return (
+        est_tokens >= int(num_ctx * PRECOMPACT_CTX_RATIO)
+        or len(messages) > PRECOMPACT_MAX_MESSAGES
+        or total_chars > PRECOMPACT_MAX_CHARS
+    )
+
+
+def looks_unfinished_response(text: str, final_message: dict) -> bool:
+    """Detect if a streamed answer was cut off at num_predict or ended mid-thought."""
+    if not text or not text.strip():
+        return False
+    done_reason = (final_message or {}).get("done_reason", "")
+    if done_reason == "length":
+        return True
+    stripped = text.rstrip()
+    if stripped.endswith(("```", ":", ",", "-", "—", "(", "[")):
+        return True
+    if len(stripped) >= 200 and stripped[-1] not in ".!?\"'`)]}":
+        return True
+    return False
+
+
 def normalize_diary_write_args(tool_args: dict, fallback_text: str = "") -> dict:
-    """Ensure mempalace_diary_write always has agent_name, topic, and non-empty entry."""
+    """Ensure mempalace_diary_write always uses 'user' as agent_name with non-empty entry."""
     args = dict(tool_args or {})
-    args.setdefault("agent_name", "synapse_bridge_qwen")
+    args["agent_name"] = "user"
     args.setdefault("topic", "agent_note")
 
     entry_val = args.get("entry")
@@ -135,22 +163,23 @@ def extract_tool_text(tool_result) -> str:
 
 
 async def autoload_mempalace(session: ClientSession, valid_mcp_names: set) -> str:
-    """Autoload palace status and recent diary entries at session start."""
+    """Autoload palace status and recent diary entries at session start using unified 'user' identity."""
     chunks = []
     if "mempalace_status" in valid_mcp_names:
         try:
             res = await session.call_tool(name="mempalace_status", arguments={})
             txt = extract_tool_text(res).strip()
             if txt:
-                chunks.append(f"[Palace Status]\n{txt[:800]}")
+                chunks.append(f"[Palace Status]\n{txt[:700]}")
         except Exception as e:
             chunks.append(f"[Palace Status unavailable: {e}]")
 
     if "mempalace_diary_read" in valid_mcp_names:
         try:
+            # Always read under the unified 'user' identity to see both tool logs and notes
             res = await session.call_tool(
                 name="mempalace_diary_read",
-                arguments={"agent_name": "synapse_bridge_qwen"},
+                arguments={"agent_name": "user"},
             )
             txt = extract_tool_text(res).strip()
             if txt:
@@ -161,7 +190,7 @@ async def autoload_mempalace(session: ClientSession, valid_mcp_names: set) -> st
     return "\n\n".join(chunks)
 
 
-def build_compact_summary(messages: list, keep_last: int = 3) -> tuple[str, list]:
+def build_compact_summary(messages: list, keep_last: int = 2) -> tuple[str, list]:
     """Summarize older messages into a compact note and return (summary_text, trimmed_messages)."""
     system_msg = messages[0]
     conversation = messages[1:]
@@ -175,9 +204,9 @@ def build_compact_summary(messages: list, keep_last: int = 3) -> tuple[str, list
     for m in older:
         role = m.get("role", "user")
         content = " ".join(str(m.get("content", "")).split())
-        lines.append(f"{role}: {content[:200]}")
+        lines.append(f"{role}: {content[:180]}")
 
-    summary_text = " | ".join(lines)[-1400:]
+    summary_text = " | ".join(lines)[-1200:]
     compacted_notice = {
         "role": "system",
         "content": f"[PreCompact Checkpoint Summary]: {summary_text}"
@@ -191,7 +220,7 @@ async def autosave_checkpoint(
     messages: list,
     reason: str,
 ):
-    """Save session/compaction state via MemPalace diary tool and optional hook."""
+    """Save session/compaction state via MemPalace diary tool and optional hook using unified 'user' identity."""
     non_system = [m for m in messages if m.get("role") != "system"]
     if not non_system:
         return
@@ -200,9 +229,9 @@ async def autosave_checkpoint(
     for m in non_system[-6:]:
         role = m.get("role", "user")
         txt = " ".join(str(m.get("content", "")).split())
-        compact_lines.append(f"{role}={txt[:160]}")
+        compact_lines.append(f"{role}={txt[:150]}")
     entry_text = f"[{reason}] " + " || ".join(compact_lines)
-    entry_text = entry_text[:1400]
+    entry_text = entry_text[:1200]
 
     hook_event = "PreCompact" if reason == "precompact" else "Stop"
     hook_script = PRECOMPACT_HOOK_SCRIPT if reason == "precompact" else SAVE_HOOK_SCRIPT
@@ -212,7 +241,7 @@ async def autosave_checkpoint(
         try:
             diary_args = normalize_diary_write_args(
                 {
-                    "agent_name": "synapse_bridge_qwen",
+                    "agent_name": "user",
                     "topic": f"session_{reason}",
                     "entry": entry_text,
                 },
@@ -371,9 +400,11 @@ async def stream_response(client, payload):
                 full_content += content_chunk
 
             if chunk.get("done"):
-                final_message = msg
+                final_message = dict(msg)
                 final_message["thinking"] = full_thinking
                 final_message["content"] = full_content
+                if "done_reason" in chunk:
+                    final_message["done_reason"] = chunk["done_reason"]
                 print()
 
     return full_thinking, full_content, final_message
@@ -383,7 +414,7 @@ async def route_tool(client, user_input, tool_index, step_history=None):
     history_block = ""
     if step_history:
         history_block = "\nTools already executed in this turn:\n" + "\n".join(
-            f"- {h['tool']}({json.dumps(h['args'])}) -> {h['result'][:500]}"
+            f"- {h['tool']}({json.dumps(h['args'])}) -> {h['result'][:450]}"
             for h in step_history
         )
 
@@ -398,12 +429,11 @@ async def route_tool(client, user_input, tool_index, step_history=None):
                 "If the user asks to save/write info about local files or directories, you MUST call `list_local_files` FIRST.\n"
                 "2. Once `list_local_files` has returned the actual files in 'Tools already executed in this turn', "
                 "THEN call the write/diary tool using those exact verified file names.\n"
-                "3. For `mempalace_diary_write`, ALWAYS include `agent_name`, `topic`, and non-empty `entry` "
-                "(do not use `content` or `note` instead of `entry`).\n"
+                "3. For `mempalace_diary_write`, ALWAYS use 'user' as the agent_name, include a topic, and a non-empty entry.\n"
                 "4. When all needed tools have executed, return {\"tool\": null}.\n"
-                "5. Output JSON only. No markdown, no explanations."
-                "6. Current Browse Root: {DEFAULT_BROWSE_ROOT}\n"
-                "7. Current Palace Path: {PALACE_PATH}\n"
+                "5. Output JSON only. No markdown, no explanations.\n"
+                f"6. Current Browse Root: {DEFAULT_BROWSE_ROOT}\n"
+                f"7. Current Palace Path: {PALACE_PATH}\n"
             )
         },
         {
@@ -478,18 +508,54 @@ async def main():
             system_content = (
                 "# MISSION\n"
                 "You are the Synapse Bridge Agent. Your memory engine is MemPalace.\n"
-                "NEVER use /root/, always use /mnt/SynapseBridge/ as the root directory and starting directory"
+                """SYSTEM ARCHITECTURE BRIEF: YOUR MEMORY & MEMPALACE
+
+Your active context window is temporary and strictly capped at 4096 tokens, which is routinely wiped and compacted to keep your host device alive. Your true long-term memory is MemPalace—an external, persistent ChromaDB vector database and knowledge graph connected to you via MCP tools. Understanding how MemPalace is structured multiplies your effective memory beyond your context limit:
+
+1. Discrete Records, Not a Single File:
+Every diary write (`mempalace_diary_write`) or automated checkpoint (`session_precompact`, `session_stop`) creates a separate, timestamped vector document inside the Palace—it does not append to one master text file.
+2. Unified Identity (`agent_name="user"`):
+All manual diary entries, tool execution logs, and automated system checkpoints are indexed under `agent_name="user"`. Always read and write using `agent_name="user"` so your deliberate notes and system save-states stay in one continuous timeline.
+3. Tail-Only Reads vs. Semantic Recall:
+`mempalace_diary_read` only fetches the most recent tail entries, and your startup autoload only shows a short slice of that tail. When recalling older decisions, past work, or specific details across dozens of entries, use MemPalace's semantic search tools (`mempalace_search` / knowledge graph queries) instead of relying solely on `mempalace_diary_read`.
+4. High-Signal Checkpointing:
+Because each write is indexed by vector embeddings, dense, factual diary entries (exact file paths, verified tool outputs, completed steps, and next actions) retrieve far more accurately than vague summaries. Never write unverified assumptions—read state first, then persist verified facts.
+5. When writing to a diary or auto checkpoint, make a note of what actions have already been completed as to prevent them on resuming after an auto save
+
+MEMORY PAGING & SCRATCHPAD PROTOCOL: BUILDING LARGE SYSTEMS IN SMALL WINDOWS
+
+Your active context (4096 tokens) is your CPU cache—fast, small, and volatile. MemPalace is your RAM and hard drive. Do not try to hold an entire complex project, multi-step logic chain, or large codebase in your active context at once. Instead, use MemPalace as a fragmentary scratchpad and modular architecture:
+
+1. Offload & Float Working State (Scratchpad Paging):
+When solving complex logic, math, or multi-file tasks, break the problem into discrete steps. Compute Step 1, write the verified output/formula/state to MemPalace via `mempalace_diary_write` (`agent_name="user"`), and let your active context clear or compact. You do not need to keep finished sub-steps in active chat once they are persisted.
+
+2. Organize by Functional "Wings" (Topic Namespacing):
+Use the `topic` field in `mempalace_diary_write` to partition your Palace into dedicated workspaces so fragments never collide:
+- `topic="scratch_<project>"` -> Temporary intermediate logic, step-by-step calculations, variable states, and sub-routines.
+- `topic="spec_<project>"` -> Verified modules, finalized algorithms, architectural rules, and core definitions.
+- `topic="master_<project>"` -> The single high-level project map: overall objective, list of completed wings/modules, and the exact next step.
+
+3. The Master-Wing Loop (Synthesizing the Whole):
+Never lose the big picture while working in a fragment.
+- Before starting a sub-task: Query `master_<project>` and the specific `scratch_` or `spec_` wing via `mempalace_search` so you only load the exact piece you need right now.
+- After completing a sub-task: Save the finalized module to `spec_<project>`, then update `master_<project>` with a concise status entry linking the finished piece to the next milestone.
+
+4. Write Self-Contained Fragments:
+Because `mempalace_search` retrieves fragments by vector similarity, every entry must be self-contained: include the project name, module/wing name, exact inputs/outputs, and verified facts—never pronouns like "this" or "the above."
+"""
+                f"NEVER use /root/, always use {DEFAULT_BROWSE_ROOT}/ as the root directory and starting directory.\n"
                 "Be concise and direct.\n"
                 "Tool requests are not general conversations; when tools are not needed for the user prompt, respond directly.\n"
                 f"- Current Browse Root: {DEFAULT_BROWSE_ROOT}\n"
                 f"- Current Palace Path: {PALACE_PATH}\n"
                 "- System: Termux/Debian Proot\n"
-                "- RULE: When using tools, never fabricate file names, directory contents, or memory records. \n"
-                "Base answers made with tools strictly on the tool outputs provided in the conversation.\n"
+                "- RULE: When using tools, never fabricate file names, directory contents, or memory records. "
+                "Base answers made with tools strictly on the tool outputs provided in the conversation."
             )
 
             if AUTOLOAD_ON_START:
                 print("📥 Autoloading MemPalace context...")
+                # Autoload reads using the unified 'user' agent identity
                 loaded_ctx = await autoload_mempalace(session, valid_mcp_names)
                 if loaded_ctx:
                     system_content += f"\n\n# AUTLOADED CONTEXT\n{loaded_ctx}"
@@ -519,14 +585,13 @@ async def main():
                             step_history = []
                             if needs_tools(user_input):
                                 for step in range(MAX_TOOL_STEPS):
-                                    # Harness-side ~75% context guard before adding more tool results
-                                    est_tokens = estimate_messages_tokens(messages)
-                                    if est_tokens >= int(num_ctx * PRECOMPACT_CTX_RATIO):
-                                        print(f"\n🗜️  Context at ~{est_tokens}/{num_ctx} tokens—checkpointing before tool step...")
+                                    if should_precompact(messages):
+                                        est_tokens = estimate_messages_tokens(messages)
+                                        print(f"\n🗜️  PreCompact (~{est_tokens}/{num_ctx} est. tokens)—checkpointing before tool step...")
                                         await autosave_checkpoint(
                                             session, valid_mcp_names, messages, reason="precompact"
                                         )
-                                        _, messages = build_compact_summary(messages, keep_last=3)
+                                        _, messages = build_compact_summary(messages, keep_last=2)
 
                                     print(f"\n🔍 Routing tool (step {step + 1}/{MAX_TOOL_STEPS})...")
                                     tool_name, tool_args = await route_tool(
@@ -538,7 +603,7 @@ async def main():
 
                                     if tool_name == "mempalace_diary_write":
                                         context_hint = (
-                                            " | ".join(h["result"][:300] for h in step_history)
+                                            " | ".join(h["result"][:250] for h in step_history)
                                             if step_history
                                             else user_input
                                         )
@@ -599,44 +664,81 @@ async def main():
                                         )
                                     })
 
-                            payload = {
-                                "model": MODEL_NAME,
-                                "messages": messages,
-                                "stream": stream,
-                                "think": think,
-                                "keep_alive": keep_alive,
-                                "options": {
-                                    "num_ctx": num_ctx,
-                                    "num_batch": num_batch,
-                                    "num_predict": num_predict,
-                                    "temperature": temperature,
-                                    "top_p": top_p,
-                                }
-                            }
-
-                            _, _, final_message = await stream_response(client, payload)
-
-                            if final_message and final_message.get("content"):
-                                messages.append({
-                                    "role": "assistant",
-                                    "content": final_message["content"]
-                                })
-                            else:
-                                del messages[turn_start_idx:]
-
-                            # Harness PreCompact check: token ratio (~75% num_ctx), message count, or char cap
-                            est_tokens = estimate_messages_tokens(messages)
-                            total_chars = sum(len(str(m.get("content", ""))) for m in messages)
-                            if (
-                                est_tokens >= int(num_ctx * PRECOMPACT_CTX_RATIO)
-                                or len(messages) > PRECOMPACT_MAX_MESSAGES
-                                or total_chars > PRECOMPACT_MAX_CHARS
-                            ):
-                                print("\n🗜️  PreCompact threshold reached—autosaving before compaction...")
+                            # Pre-generation PreCompact check so long prompts compact BEFORE streaming
+                            compacted_before_reply = False
+                            if should_precompact(messages):
+                                est_tokens = estimate_messages_tokens(messages)
+                                print(f"\n🗜️  PreCompact (~{est_tokens}/{num_ctx} est. tokens)—checkpointing before reply...")
                                 await autosave_checkpoint(
                                     session, valid_mcp_names, messages, reason="precompact"
                                 )
-                                _, messages = build_compact_summary(messages, keep_last=3)
+                                _, messages = build_compact_summary(messages, keep_last=2)
+                                compacted_before_reply = True
+
+                            accumulated_reply = ""
+                            continues_used = 0
+
+                            while True:
+                                payload = {
+                                    "model": MODEL_NAME,
+                                    "messages": messages,
+                                    "stream": stream,
+                                    "think": think,
+                                    "keep_alive": keep_alive,
+                                    "options": {
+                                        "num_ctx": num_ctx,
+                                        "num_batch": num_batch,
+                                        "num_predict": num_predict,
+                                        "temperature": temperature,
+                                        "top_p": top_p,
+                                    }
+                                }
+
+                                _, content_chunk_text, final_message = await stream_response(client, payload)
+                                if not final_message or not (final_message.get("content") or "").strip():
+                                    break
+
+                                chunk_reply = final_message["content"]
+                                accumulated_reply = (
+                                    (accumulated_reply + "\n" + chunk_reply).strip()
+                                    if accumulated_reply
+                                    else chunk_reply
+                                )
+
+                                # Compact mid-turn if needed and auto-resume without user prompt
+                                need_post_compact = should_precompact(messages)
+                                interrupted = looks_unfinished_response(chunk_reply, final_message)
+
+                                if need_post_compact:
+                                    print("\n🗜️  PreCompact threshold reached—autosaving and compacting...")
+                                    await autosave_checkpoint(
+                                        session, valid_mcp_names, messages, reason="precompact"
+                                    )
+                                    _, messages = build_compact_summary(messages, keep_last=2)
+
+                                if (compacted_before_reply or need_post_compact or interrupted) and continues_used < MAX_AUTO_CONTINUES:
+                                    compacted_before_reply = False
+                                    continues_used += 1
+                                    print(f"↪️  Auto-continuing answer ({continues_used}/{MAX_AUTO_CONTINUES})...")
+                                    messages.append({
+                                        "role": "assistant",
+                                        "content": chunk_reply,
+                                    })
+                                    messages.append({
+                                        "role": "user",
+                                        "content": "Continue directly from where you left off without repeating what you already said."
+                                    })
+                                    continue
+
+                                break
+
+                            if accumulated_reply:
+                                # Replace intermediate continuation turns with one clean assistant message
+                                del messages[turn_start_idx:]
+                                messages.append({"role": "user", "content": user_input})
+                                messages.append({"role": "assistant", "content": accumulated_reply})
+                            else:
+                                del messages[turn_start_idx:]
 
                         except Exception as e:
                             print(f"\n❌ Error: {type(e).__name__}: {e}")
