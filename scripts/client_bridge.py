@@ -14,8 +14,8 @@ logging.basicConfig(level=logging.WARNING)
 os.environ.setdefault("ORT_LOG_SEVERITY_LEVEL", "3")
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
-MODEL_NAME = "qwen3.5:0.8b"
-##MODEL_NAME = "qwen3.5:2b"
+##MODEL_NAME = "qwen3.5:0.8b"
+MODEL_NAME = "qwen3.5:2b"
 MAX_TOOL_STEPS = 4
 DEFAULT_BROWSE_ROOT = (
     "/mnt/SynapseBridge" if os.path.isdir("/mnt/SynapseBridge") else os.getcwd()
