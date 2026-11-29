@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import httpx
 import json
 import os
@@ -18,8 +19,8 @@ os.environ.setdefault("ORT_LOG_SEVERITY_LEVEL", "3")
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL_NAME = "qwen3.5:2b"
-MAX_TOOL_STEPS = 4
-MAX_AUTO_CONTINUES = 2
+MAX_TOOL_STEPS = 10
+MAX_AUTO_CONTINUES = 1
 DEFAULT_BROWSE_ROOT = (
     "/mnt/SynapseBridge" if os.path.isdir("/mnt/SynapseBridge") else os.getcwd()
 )
@@ -230,7 +231,15 @@ async def autosave_checkpoint(
         role = m.get("role", "user")
         txt = " ".join(str(m.get("content", "")).split())
         compact_lines.append(f"{role}={txt[:150]}")
-    entry_text = f"[{reason}] " + " || ".join(compact_lines)
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    if reason == "stop":
+        entry_text = (
+            f"[SESSION_COMPLETED | {timestamp}] "
+            "STATUS: COMPLETED — Previous session concluded. Do not repeat or re-execute these actions on startup. | "
+            + " || ".join(compact_lines)
+        )
+    else:
+        entry_text = f"[{reason} | {timestamp}] " + " || ".join(compact_lines)
     entry_text = entry_text[:1200]
 
     hook_event = "PreCompact" if reason == "precompact" else "Stop"
@@ -520,7 +529,9 @@ All manual diary entries, tool execution logs, and automated system checkpoints 
 `mempalace_diary_read` only fetches the most recent tail entries, and your startup autoload only shows a short slice of that tail. When recalling older decisions, past work, or specific details across dozens of entries, use MemPalace's semantic search tools (`mempalace_search` / knowledge graph queries) instead of relying solely on `mempalace_diary_read`.
 4. High-Signal Checkpointing:
 Because each write is indexed by vector embeddings, dense, factual diary entries (exact file paths, verified tool outputs, completed steps, and next actions) retrieve far more accurately than vague summaries. Never write unverified assumptions—read state first, then persist verified facts.
-5. When writing to a diary or auto checkpoint, make a note of what actions have already been completed as to prevent them on resuming after an auto save
+5. When writing to a diary or auto checkpoint, make a note of what actions have already been completed as to prevent them on resuming after an auto save.
+6. Completed Session Markers (`[SESSION_COMPLETED]`):
+When a session ends cleanly, `autosave_checkpoint` writes a `[SESSION_COMPLETED]` marker to the diary. On startup, treat any autoloaded diary entries tagged `[SESSION_COMPLETED]` (or `session_stop`) as finished historical context for reference only—NEVER automatically repeat, resume, or re-execute a completed session's workflow unless the user explicitly asks you to do so in the new session.
 
 MEMORY PAGING & SCRATCHPAD PROTOCOL: BUILDING LARGE SYSTEMS IN SMALL WINDOWS
 
@@ -558,7 +569,10 @@ Because `mempalace_search` retrieves fragments by vector similarity, every entry
                 # Autoload reads using the unified 'user' agent identity
                 loaded_ctx = await autoload_mempalace(session, valid_mcp_names)
                 if loaded_ctx:
-                    system_content += f"\n\n# AUTLOADED CONTEXT\n{loaded_ctx}"
+                    system_content += (
+                        "\n\n# AUTLOADED CONTEXT (Reference Only — Do NOT repeat [SESSION_COMPLETED] sessions)\n"
+                        f"{loaded_ctx}"
+                    )
                     print("✅ Autoload complete.")
 
             messages = [{"role": "system", "content": system_content}]
