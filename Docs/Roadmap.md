@@ -40,4 +40,3 @@ Build guardrails early, not after the agent is already powerful. Start with comm
 6. Add recovery, logging, and restart automation last. [1][2][4]
 
 A good first production target is not “general autonomy,” but a **bounded operator** that can manage a few Android workflows safely and consistently.
-
