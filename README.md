@@ -218,7 +218,7 @@ cd-bridge && mkdir -p ./OllamaGenerated
 apt update && apt install -y tar zstd curl
 
 ```
-### 🟡 Step 5: Download and install Ollama, Gemma:2b and qwen3.5:0.8b
+### 🟡 Step 5: Download and install Ollama, Gemma:2b and qwen3.5:2b
 (You can download higher versions if you like. We are building this on a 5gig ram phone and these are the models that support our hardware)
 
 1. For Android / ARM64 Systems (Most Users):
@@ -245,12 +245,12 @@ nohup ollama serve > ollama.log 2>&1 &
 #Install gemma:2b
 
 ```
-4. Pull qwen3.5:0.8b model into Ollama
+4. Pull qwen3.5:2b model into Ollama
 ```bash
-ollama pull qwen3.5:0.8b
+ollama pull qwen3.5:2b
 
 ```
-4. Allow Qwen to to see MCP tools via script.
+5. Allow Qwen to to see MCP tools via script.
 ```bash
 #Pip install MCP httpx
 pip install ollama mcp httpx mcpo
