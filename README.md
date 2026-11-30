@@ -3,7 +3,7 @@ PASTE AS IS INTO A ANDROID LLM PROMPT
 ### 🌉 Synapse Bridge v0.0.7.0b-QWEN
 An Android agentic framework that provides a local AI Agent with low-latency access to the mempalace mcp tool set, Android filesystem and hardware APIs.
 
-Testing with: qwen3.5:0.8b, qwen2.5-coder:3b-instruct-q4_K_M, qwen2.5-coder:1.5b, qwen2.5:3b and Gemma:2b
+Testing with: qwen3.5:2b, qwen3.5:0.8b, qwen2.5-coder:3b-instruct-q4_K_M, qwen2.5-coder:1.5b, qwen2.5:3b and Gemma:2b
 
 
 For devs utilizing this project as a platform to develop Agents on Android:
