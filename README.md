@@ -9,9 +9,10 @@ Testing with: qwen3.5:2b, qwen3.5:0.8b, qwen2.5-coder:3b-instruct-q4_K_M, qwen2.
 For devs utilizing this project as a platform to develop Agents on Android:
 [Roadmap](./Docs/Roadmap.md)
 
-Main repo:
-[SynapseBridge](https://github.com/p1m37aradox/SynapseBridge)
+Main Repo: [SynapseBridge](https://github.com/p1m37aradox/SynapseBridge/)
 
+
+Developer: [Updated Repo:](https://github.com/p1m37aradox/SynapseBridge/tree/local-qwen-gemma/)
 
 > ### ⚠️ CAUTION: PREREQUISITE KNOWLEDGE
 > This is an **Expert-Level** deployment. It requires basic familiarity with the Linux CLI and Android file permissions. **DO NOT** attempt this if you are not comfortable managing background processes or troubleshooting environment variables.
