@@ -65,7 +65,7 @@ pkg install curl termux-api tmux wget python nodejs proot-distro openssh git -y
 cd ~/storage/shared/
 
 # Install the SynapseBridge repo
-git clone -b local-qwen-gemma https://github.com/p1m37aradox/SynapseBridge.git
+git clone -b main https://github.com/p1m37aradox/SynapseBridge.git
 
 #Grant Script Executable Permissions
 mkdir -p ./scripts
