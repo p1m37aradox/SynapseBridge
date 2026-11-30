@@ -14,9 +14,6 @@ For devs utilizing this project as a platform to develop Agents on Android:
 Main repo:
 [SynapseBridge](https://github.com/p1m37aradox/SynapseBridge)
 
-Gemini repo:
-[SynapseBridge-gemini.active](https://github.com/p1m37aradox/SynapseBridge/tree/gemini-active)
-
 > ### ⚠️ CAUTION: PREREQUISITE KNOWLEDGE
 > This is an **Expert-Level** deployment. It requires basic familiarity with the Linux CLI and Android file permissions. **DO NOT** attempt this if you are not comfortable managing background processes or troubleshooting environment variables.
 >
