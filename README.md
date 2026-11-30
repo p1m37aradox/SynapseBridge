@@ -390,18 +390,27 @@ Type "mempalace wake up" in the Qwen window.
 | **exit** | Leaves Debian/Venv and returns to the previous prompt. | Debian Guest |
 
 
-**Commence Testing! GLHF**
 
-> ### 📱 BUILD NOTES v0.0.6b vs 0.0.7b
-> The bigget issue with LOCAL Android Agentic AI is hardware limitations and Root. The philosophy for our project is to create a secure system that doesn't require the user to have a rooted device or require access to a computer for ADB functions.
->This version is the proven operational build utilizing the MemPalace repo as is. This project will be moving into proof of concept until our (SynapseBridge) future builds create a optimized environment do to the inherent hardware limitations  of the target audiance (4gb-6gb ram consumer level Android devices without GPU vram).
-> In previous versions we attempted a independent MCP and client script via SSE. The idealogy of ver:0.0.6b setup was to run a leaner version of the mempalace mcp and not load the 2500+ line mcp_server.py file from mempalace as a way to free up context window and token data. It created to many issues with broken stdio and tool calling anomolies.
->Currently the agent that doesn't crash our system in a 6gig Android device is qwen3.5:0.8b. We are currently using the "thinking" feature found in the 3.5 builds to track down errors. We have had success with all the others up until we moved to the default mempalace mcp_server.py. As we've been working with it, its been a matter of teaching it to avoid over loading it's context window with varieid results.
->Since moving to the default mempalce design, we can perform successful tool calling without errors. Getting an agent to run without hitting the Android Phantom Task and Low Memory Killer found in Android 12 and newer, including other underlying limitations, such as not being able to create usable zram/swap file do to carrier locks, has been the only real challenge.
->Which brings us to our test hardware (which we assume is a good sample of what the target audiance will have.) After loading Termux, Debian, Venv, mcp_server.py, Ollama serve and qwen, we are left with approx 1.9gb if "free" ram. If we use a model that's larger than 0.8b, we almost immediatly go into a 30min processing time or a kill crash.
->If Ram was not an issue, this system would be running on  Open WebUI or another chat interface.
->If you are testing our package on higher end hardware, let us know about your hardware and performance in our discussion board.
->We tested [Open WebUI][open-webui] and [Chatboost][chatboost] with positive results. If you have the system resources, use your llm of choice for assitance in setting them up.
+##📱 BUILD NOTES: v0.0.6b vs. Latest Build (v0.1.6-beta)
+Project Philosophy
+The core challenge of running local agentic AI on Android is navigating strict hardware constraints without requiring root access or a PC for ADB workarounds. Our goal with SynapseBridge is to deliver a self-contained, plug-and-play framework for standard consumer devices (4GB–6GB RAM, no dedicated VRAM).
+What started as a baseline proof-of-concept running the stock MemPalace repository has evolved into an active local runtime capable of persistent vector memory, hardware-aware resource management, and autonomous session continuity across crashes.
+Architecture Shift: Custom SSE vs. Stock mcp_server.py + client_bridge.py
+ * v0.0.6b (Lean Custom MCP): Earlier builds attempted to run an independent MCP and client script over SSE, bypassing MemPalace's 2,500+ line mcp_server.py to conserve context window and token overhead. However, this introduced unstable stdio behavior and tool-calling anomalies.
+ * Current Build (Stock MemPalace + client_bridge.py): Adopting the default mcp_server.py over stdio paired with our custom client_bridge.py orchestrator eliminated tool-calling anomalies and enabled reliable multi-step execution against ChromaDB and MemPalace.
+Model Upgrade: qwen3.5:0.8b → qwen3.5:2b
+ * Why We Stepped Up: While qwen3.5:0.8b fit comfortably in memory, it lacked the reasoning stability to chain tool calls reliably without drifting. Upgrading to qwen3.5:2b provided the reasoning floor required for reliable tool routing and self-monitoring.
+ * Taming "Overthinking" & Memory Overhead: In early 2b tests, unbounded reasoning ("thinking") loops caused context bloat and triggered Android OS kills. We stabilized qwen3.5:2b on 6GB hardware by tuning runtime parameters—disabling runaway thinking (think = False), enabling Flash Attention, quantizing the KV cache (OLLAMA_KV_CACHE_TYPE=q8_0), and tightening num_ctx.
+Major Milestone: Autonomous Cross-Crash Memory Recovery
+ * Self-Persisting State: We achieved full cross-crash session recovery on device. When approaching context exhaustion, the local qwen3.5:2b agent recognizes the limit, writes a structured checkpoint to its MemPalace agent diary prior to an out-of-memory (OOM) crash, and seamlessly resumes its interrupted task after restart by reading back the saved entry.
+ * Harness-Level Guardrails: Building on community feedback and live stress tests, we are actively hardening client_bridge.py with automated pre-compaction triggers (forcing checkpoints before context saturation) and tool-output capping (truncating verbose outputs like directory listings while paging full logs to disk) so stability doesn't rely solely on model self-awareness.
+Android OS & Hardware Bottlenecks
+ * Memory Footprint: After initializing Termux, Debian (proot), the Python venv, mcp_server.py, ollama serve, and qwen3.5:2b, our 6GB test device operates with roughly 1.9GB of free RAM—leaving a razor-thin margin before hitting the Android 12+ Phantom Process Killer and Low Memory Killer (LMK).
+ * Unrooted Constraints: Because carrier locks prevent configuring usable zram or swap files on unrooted consumer devices, keeping the KV cache quantized and tool outputs bounded remains critical to preventing OOM termination.
+High-End Hardware & Alternative UIs
+If RAM isn't a bottleneck on your setup, this backend pairs well with full-featured chat interfaces—we have tested Open WebUI and Chatbox with positive results.
+ * Have extra system resources? Use your preferred LLM to help wire them up to SynapseBridge.
+ * Testing on higher-end hardware? Drop your device specs, quantization settings, and performance benchmarks in the GitHub Discussions (p1m37aradox/SynapseBridge) so we can track scalability across devices.
 
 
 ### 🛠️ Troubleshooting & Health
