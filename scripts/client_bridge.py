@@ -18,14 +18,16 @@ from mcp.client.stdio import stdio_client, StdioServerParameters
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL_NAME = "qwen3.5:2b"
-MAX_TOOL_STEPS = 8
+MAX_TOOL_STEPS = 5
 DEFAULT_BROWSE_ROOT = "/mnt/SynapseBridge" if os.path.isdir("/mnt/SynapseBridge") else os.getcwd()
 PALACE_PATH = os.environ.get("MEMPALACE_PALACE", "/mnt/SynapseBridge/palace")
 
 AUTOLOAD_ON_START = True
 AUTOSAVE_ON_STOP = True
 PRECOMPACT_MAX_MESSAGES = 6
-PRECOMPACT_MAX_CHARS = 2800
+
+#HALF WAS 2800
+PRECOMPACT_MAX_CHARS = 1400
 PRECOMPACT_CTX_RATIO = 0.55
 
 MAX_PREVIEW_ENTRIES = 25
@@ -57,8 +59,9 @@ MEMORY_KEYWORDS = {
 }
 DIRECTORY_KEYWORDS = {
     "file", "files", "folder", "folders", "directory", "directories",
-    "dir", "ls", "tree", "path", "scripts", "repo"
+    "dir", "ls", "tree", "path", "scripts", "repo", "read", "open", "view", "cat", "inspect", "write", "edit", "update", "create", "append"
 }
+
 NO_TOOL_PHRASES = {
     "do not execute", "don't execute", "do not run", "don't run",
     "do not call", "don't call", "do not use", "don't use",
@@ -205,7 +208,6 @@ def extract_tool_text(tool_result) -> str:
         return getattr(tool_result.content, "text", str(tool_result.content))
     return ""
 
-
 async def autoload_mempalace(session: ClientSession, valid_mcp_names: set) -> str:
     chunks = []
     if "mempalace_status" in valid_mcp_names:
@@ -317,6 +319,101 @@ def list_local_files(path: str = None, max_depth: int = 2) -> str:
         indent=2,
     )
 
+def _resolve_safe_path(raw_path: str) -> Path:
+    root = Path(DEFAULT_BROWSE_ROOT).resolve()
+    target = Path(os.path.expanduser(raw_path.strip())).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"Access denied: {target} is outside {root}")
+    return target
+
+
+def read_local_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
+    if not path or not isinstance(path, str):
+        return json.dumps({"error": "Missing 'path' argument."})
+    try:
+        target = _resolve_safe_path(path)
+        if not target.is_file():
+            return json.dumps({"error": f"File not found: {target}"})
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        total = len(lines)
+        s = max(1, int(start_line or 1))
+        e = min(total, max(s, int(end_line or (s + 199))))
+        numbered = "\n".join(f"{i}: {lines[i - 1]}" for i in range(s, e + 1))
+        return f"File: {target} (lines {s}-{e} of {total})\n{numbered}"
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+def _confirm_disk_write(action_desc: str) -> bool:
+    ans = input(f"\n[Confirm] {action_desc} Proceed? [y/N]: ").strip().lower()
+    return ans in {"y", "yes"}
+
+
+def write_local_file(path: str, content: str, mode: str = "overwrite") -> str:
+    if not path or not isinstance(path, str):
+        return json.dumps({"error": "Missing 'path' argument."})
+    if content is None:
+        return json.dumps({"error": "Missing 'content' argument."})
+    try:
+        target = _resolve_safe_path(path)
+        text = str(content)
+        if not _confirm_disk_write(f"{mode.upper()} {target} ({len(text)} bytes)"):
+            return json.dumps({"status": "cancelled", "reason": "User declined write."})
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if mode == "append" and target.exists():
+            with target.open("a", encoding="utf-8") as f:
+                f.write(text)
+        else:
+            target.write_text(text, encoding="utf-8")
+        return json.dumps({"status": "ok", "path": str(target), "mode": mode, "bytes_written": len(text)})
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+
+def patch_local_file(path: str, old_text: str, new_text: str) -> str:
+    if not path or not isinstance(path, str):
+        return json.dumps({"error": "Missing 'path' argument."})
+    if not isinstance(old_text, str) or not old_text:
+        return json.dumps({"error": "Missing 'old_text' argument."})
+    if new_text is None:
+        return json.dumps({"error": "Missing 'new_text' argument."})
+    try:
+        target = _resolve_safe_path(path)
+        if not target.is_file():
+            return json.dumps({"error": f"File not found: {target}"})
+        body = target.read_text(encoding="utf-8", errors="replace")
+        matches = body.count(old_text)
+        if matches != 1:
+            return json.dumps({"error": f"Expected 1 match, found {matches}."})
+        if not _confirm_disk_write(f"PATCH {target}"):
+            return json.dumps({"status": "cancelled", "reason": "User declined patch."})
+        target.write_text(body.replace(old_text, str(new_text), 1), encoding="utf-8")
+        return json.dumps({"status": "ok", "path": str(target), "patched": True})
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+        
+def grep_local_file(path: str, query: str, max_matches: int = 20) -> str:
+    if not path or not isinstance(path, str):
+        return json.dumps({"error": "Missing 'path' argument."})
+    if not query or not isinstance(query, str):
+        return json.dumps({"error": "Missing 'query' argument."})
+    try:
+        target = _resolve_safe_path(path)
+        if not target.is_file():
+            return json.dumps({"error": f"File not found: {target}"})
+        q = query.lower()
+        cap = max(1, min(int(max_matches or 20), 50))
+        hits = []
+        for idx, line in enumerate(target.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            if q in line.lower():
+                hits.append(f"{idx}: {line[:200]}")
+                if len(hits) >= cap:
+                    break
+        return json.dumps({"path": str(target), "query": query, "matches": hits}, indent=2)
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+
+
 
 def needs_tools(text: str) -> bool:
     lowered = text.lower()
@@ -334,6 +431,13 @@ def build_tool_index(tools_response) -> str:
         args_sig = ", ".join(f"{k}{'*' if k in required else ''}" for k in props)
         lines.append(f"- {tool.name}({args_sig}): {desc}")
     lines.append(f"- list_local_files(path, max_depth): List files/folders (capped preview; full list at {FULL_LISTING_PATH}).")
+    lines.append("- read_local_file(path*, start_line, end_line): Read numbered lines from a local file.")
+    lines.append("- gre0_local_file(path*, start_line, end_line): Read numbered lines from a local file.")
+    lines.append("- write_local_file(path*, content*, mode): Write ('overwrite' or 'append') text to a local file.")
+    lines.append("- patch_local_file(path*, old_text*, new_text*): Replace an exact unique text block in a file.")
+    desc = (tool.description or "").splitlines()[0][:60]
+
+
     return "\n".join(lines)
 
 
@@ -393,7 +497,7 @@ async def route_tool(client, user_input, tool_index, step_history=None):
             "options": {
                 "num_ctx": num_ctx,
                 "num_batch": num_batch,
-                "num_predict": 200,
+                "num_predict": 400,
                 "temperature": 0.1,
                 "top_p": top_p,
             },
@@ -458,6 +562,23 @@ async def main():
                                         break
                                     if tool_name == "list_local_files":
                                         tool_text = list_local_files(path=tool_args.get("path"), max_depth=tool_args.get("max_depth", 2))
+                                    elif tool_name == "read_local_file":
+                                        tool_text = read_local_file(
+                                            path=tool_args.get("path"),
+                                            start_line=tool_args.get("start_line", 1),
+                                            end_line=tool_args.get("end_line", 200),
+                                        )
+                                    elif tool_name == "write_local_file":
+                                        tool_text = write_local_file(
+                                            path=tool_args.get("path"),
+                                            content=tool_args.get("content"),
+                                            mode=tool_args.get("mode", "overwrite"),
+                                        )
+                                    elif tool_name == "patch_local_file":
+                                        tool_text = patch_local_file(path=tool_args.get("path"),
+                                        old_text=tool_args.get("old_text"),
+                                        new_text=tool_args.get("new_text"),
+                                        )
                                     elif tool_name in valid_mcp_names:
                                         tool_text = extract_tool_text(await session.call_tool(name=tool_name, arguments=tool_args)) or "OK"
                                     else:
@@ -470,10 +591,14 @@ async def main():
                                             max_tokens=DIARY_MAX_TOKENS,
                                         )
                                         print(f"Diary slice: {stats['before_est_tokens']} -> {stats['after_est_tokens']} est. tokens")
+                                    elif tool_name == "read_local_file":
+                                        if len(tool_text) > MAX_TOOL_RESULT_CHARS:
+                                            tool_text = tool_text[:MAX_TOOL_RESULT_CHARS] + "\n...[truncated]"
                                     else:
                                         tool_text = extract_target_snippets(tool_text, user_input, max_lines=DIARY_MAX_LINES)
                                         if len(tool_text) > MAX_TOOL_RESULT_CHARS:
                                             tool_text = tool_text[:MAX_TOOL_RESULT_CHARS] + "\n...[truncated]"
+
                                     step_history.append({"tool": tool_name, "args": tool_args, "result": tool_text})
                                 if step_history:
                                     before_tok = estimate_messages_tokens(messages)
