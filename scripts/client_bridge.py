@@ -554,16 +554,15 @@ async def stream_response(client, payload):
                 t = msg.get("thinking", "")
                 c = msg.get("content", "")
                 if t:
-                    if not printed_think:
-                        stop_evt.set()
-                        await spin_task
-                        print("\n[Thinking] ", end="", flush=True)
-                        printed_think = True
-                    print(t, end="", flush=True)
                     thinking_buf += t
                     if len(thinking_buf) - last_spill >= 1200:
-                        save_think_checkpoint(payload["messages"][-1].get("content", ""), thinking_buf, "stream_spill")
+                        save_think_checkpoint(
+                            payload["messages"][-1].get("content", ""),
+                            thinking_buf,
+                            "stream_spill",
+                        )
                         last_spill = len(thinking_buf)
+
                 if c:
                     if not printed_reply:
                         if not stop_evt.is_set():
