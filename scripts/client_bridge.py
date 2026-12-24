@@ -17,8 +17,9 @@ from mcp import ClientSession
 from mcp.client.stdio import stdio_client, StdioServerParameters
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
+##MODEL_NAME = "qwen3.5:2b"
 MODEL_NAME = "qwen3.5:2b"
-MAX_TOOL_STEPS = 5
+MAX_TOOL_STEPS = 100
 DEFAULT_BROWSE_ROOT = "/mnt/SynapseBridge" if os.path.isdir("/mnt/SynapseBridge") else os.getcwd()
 PALACE_PATH = os.environ.get("MEMPALACE_PALACE", "/mnt/SynapseBridge/palace")
 
@@ -26,12 +27,14 @@ AUTOLOAD_ON_START = True
 AUTOSAVE_ON_STOP = True
 PRECOMPACT_MAX_MESSAGES = 6
 
-#HALF WAS 2800
-PRECOMPACT_MAX_CHARS = 1400
+#WAS 2400
+PRECOMPACT_MAX_CHARS = 2041
 PRECOMPACT_CTX_RATIO = 0.55
 
 MAX_PREVIEW_ENTRIES = 25
 FULL_LISTING_PATH = Path("/tmp/synapse_last_dir_listing.json")
+THINK_CHECKPOINT_PATH = Path("/tmp/synapse_think_checkpoint.json")
+THINK_RESUME_HOPS = 2
 
 DIARY_DEFAULT_LAST_N = 3
 DIARY_MAX_LINES = 250
@@ -41,13 +44,15 @@ CHARS_PER_TOKEN_EST = 4
 MAX_TOOL_RESULT_CHARS = DIARY_MAX_TOKENS * CHARS_PER_TOKEN_EST
 
 stream = True
-think = False
+think = True
 keep_alive = -1
-num_ctx = 3072
+num_ctx = 4082
 num_batch = 256
-num_predict = 512
-temperature = 0.2
-top_p = 0.8
+num_predict = 1024
+temperature = 0.6
+top_p = 0.95
+top_k = 20
+min_p = 0
 
 SAVE_HOOK_SCRIPT = os.environ.get("MEMPAL_SAVE_HOOK", "/path/to/mempalace/hooks/mempal_save_hook.sh")
 PRECOMPACT_HOOK_SCRIPT = os.environ.get("MEMPAL_PRECOMPACT_HOOK", "/path/to/mempalace/hooks/mempal_precompact_hook.sh")
@@ -61,12 +66,56 @@ DIRECTORY_KEYWORDS = {
     "file", "files", "folder", "folders", "directory", "directories",
     "dir", "ls", "tree", "path", "scripts", "repo", "read", "open", "view", "cat", "inspect", "write", "edit", "update", "create", "append"
 }
+TOOL_CAPABILITY_KEYWORDS = {"tools", "tool", "api", "apis", "capabilities", "commands"}
 
 NO_TOOL_PHRASES = {
     "do not execute", "don't execute", "do not run", "don't run",
     "do not call", "don't call", "do not use", "don't use",
     "skip tools", "skip tool", "no tools", "no tool"
 }
+
+LOCAL_FS_TOOLS = (
+    "list_local_files",
+    "read_local_file",
+    "grep_local_file",
+    "write_local_file",
+    "patch_local_file",
+)
+
+AUDIT_KEYWORDS = {"audit", "mismatch", "missing", "where is", "locate", "verify path", "check path"}
+
+
+def is_fs_audit_request(text: str) -> bool:
+    lowered = text.lower()
+    return any(k in lowered for k in AUDIT_KEYWORDS)
+
+
+NEW_SESSION_ON_START = os.environ.get("SYNAPSE_NEW_SESSION", "").strip().lower() in {"1", "true", "yes"}
+
+
+def is_new_session_prompt(text: str) -> bool:
+    cleaned = " ".join(text.strip().lower().split())
+    return cleaned in {"new session", "/new", "start new session"} or cleaned.startswith("new session ")
+
+
+def classify_intent(text: str) -> str:
+    lowered = text.lower()
+    has_fs = any(w in lowered for w in DIRECTORY_KEYWORDS)
+    has_mem = any(w in lowered for w in MEMORY_KEYWORDS)
+    if has_fs and not has_mem:
+        return "fs"
+    if has_mem and not has_fs:
+        return "memory"
+    return "both"
+
+
+def filter_tool_index(tool_index: str, mode: str) -> str:
+    lines = tool_index.splitlines()
+    if mode == "fs":
+        return "\n".join(l for l in lines if any(l.startswith(f"- {t}(") for t in LOCAL_FS_TOOLS))
+    if mode == "memory":
+        return "\n".join(l for l in lines if not any(l.startswith(f"- {t}(") for t in LOCAL_FS_TOOLS))
+    return tool_index
 
 
 def estimate_messages_tokens(messages: list) -> int:
@@ -76,12 +125,28 @@ def estimate_messages_tokens(messages: list) -> int:
 
 def should_precompact(messages: list) -> bool:
     est_tokens = estimate_messages_tokens(messages)
-    total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+    convo_chars = sum(len(str(m.get("content", ""))) for m in messages[1:])
     return (
         est_tokens >= int(num_ctx * PRECOMPACT_CTX_RATIO)
         or len(messages) > PRECOMPACT_MAX_MESSAGES
-        or total_chars > PRECOMPACT_MAX_CHARS
+        or convo_chars > PRECOMPACT_MAX_CHARS
     )
+
+
+def save_think_checkpoint(user_input: str, thinking_text: str, reason: str) -> str:
+    tail = thinking_text[-1800:] if thinking_text else ""
+    payload = {
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "reason": reason,
+        "prompt": user_input[:400],
+        "thinking_tail": tail,
+    }
+    try:
+        THINK_CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        THINK_CHECKPOINT_PATH.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return tail
 
 
 def extract_target_snippets(
@@ -208,17 +273,18 @@ def extract_tool_text(tool_result) -> str:
         return getattr(tool_result.content, "text", str(tool_result.content))
     return ""
 
-async def autoload_mempalace(session: ClientSession, valid_mcp_names: set) -> str:
+
+async def autoload_mempalace(session: ClientSession, valid_mcp_names: set, skip_diary: bool = False) -> str:
     chunks = []
     if "mempalace_status" in valid_mcp_names:
         try:
             res = await session.call_tool(name="mempalace_status", arguments={})
             txt = extract_tool_text(res).strip()
             if txt:
-                chunks.append(f"[Palace Status]\n{txt[:700]}")
+                chunks.append(f"[Palace Status]\n{txt[:350]}")
         except Exception as e:
             chunks.append(f"[Palace Status unavailable: {e}]")
-    if "mempalace_diary_read" in valid_mcp_names:
+    if not skip_diary and "mempalace_diary_read" in valid_mcp_names:
         try:
             res = await session.call_tool(
                 name="mempalace_diary_read",
@@ -226,7 +292,7 @@ async def autoload_mempalace(session: ClientSession, valid_mcp_names: set) -> st
             )
             txt = extract_tool_text(res).strip()
             if txt:
-                sliced_txt, _ = slice_diary_result_text(txt, max_lines=DIARY_MAX_LINES, max_tokens=300)
+                sliced_txt, _ = slice_diary_result_text(txt, max_lines=DIARY_MAX_LINES, max_tokens=180)
                 chunks.append(f"[Recent Diary]\n{sliced_txt}")
         except Exception as e:
             chunks.append(f"[Diary read unavailable: {e}]")
@@ -234,14 +300,21 @@ async def autoload_mempalace(session: ClientSession, valid_mcp_names: set) -> st
 
 
 def build_compact_summary(messages: list, keep_last: int = 2) -> tuple[str, list]:
-    system_msg = messages[0]
+    system_msg = dict(messages[0])
     conversation = messages[1:]
     if len(conversation) <= keep_last:
         return "", messages
     older, recent = conversation[:-keep_last], conversation[-keep_last:]
-    lines = [f"{m.get('role', 'user')}: {' '.join(str(m.get('content', '')).split())[:180]}" for m in older]
+    lines = [
+        f"{m.get('role', 'user')}: {' '.join(str(m.get('content', '')).split())[:180]}"
+        for m in older
+    ]
     summary_text = " | ".join(lines)[-1200:]
-    return summary_text, [system_msg, {"role": "system", "content": f"[PreCompact Checkpoint Summary]: {summary_text}"}] + recent
+
+    base_sys = str(system_msg.get("content", "")).split("\n\n[PreCompact Checkpoint Summary]:", 1)[0]
+    system_msg["role"] = "system"
+    system_msg["content"] = f"{base_sys}\n\n[PreCompact Checkpoint Summary]: {summary_text}"
+    return summary_text, [system_msg] + recent
 
 
 async def autosave_checkpoint(session: ClientSession, valid_mcp_names: set, messages: list, reason: str):
@@ -319,6 +392,7 @@ def list_local_files(path: str = None, max_depth: int = 2) -> str:
         indent=2,
     )
 
+
 def _resolve_safe_path(raw_path: str) -> Path:
     root = Path(DEFAULT_BROWSE_ROOT).resolve()
     target = Path(os.path.expanduser(raw_path.strip())).resolve()
@@ -342,6 +416,7 @@ def read_local_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
         return f"File: {target} (lines {s}-{e} of {total})\n{numbered}"
     except Exception as e:
         return json.dumps({"error": str(e)})
+
 
 def _confirm_disk_write(action_desc: str) -> bool:
     ans = input(f"\n[Confirm] {action_desc} Proceed? [y/N]: ").strip().lower()
@@ -390,7 +465,8 @@ def patch_local_file(path: str, old_text: str, new_text: str) -> str:
         return json.dumps({"status": "ok", "path": str(target), "patched": True})
     except Exception as e:
         return json.dumps({"error": str(e)})
-        
+
+
 def grep_local_file(path: str, query: str, max_matches: int = 20) -> str:
     if not path or not isinstance(path, str):
         return json.dumps({"error": "Missing 'path' argument."})
@@ -413,58 +489,102 @@ def grep_local_file(path: str, query: str, max_matches: int = 20) -> str:
         return json.dumps({"error": str(e)})
 
 
-
-
 def needs_tools(text: str) -> bool:
     lowered = text.lower()
     if any(phrase in lowered for phrase in NO_TOOL_PHRASES):
         return False
-    return any(w in lowered for w in MEMORY_KEYWORDS) or any(w in lowered for w in DIRECTORY_KEYWORDS)
+    return (
+        any(w in lowered for w in MEMORY_KEYWORDS)
+        or any(w in lowered for w in DIRECTORY_KEYWORDS)
+        or any(w in lowered for w in TOOL_CAPABILITY_KEYWORDS)
+    )
 
 
 def build_tool_index(tools_response) -> str:
-    lines = []
+    # List local filesystem tools FIRST for positional bias on small models
+    lines = [
+        f"- list_local_files(path, max_depth): List files/folders (capped preview; full list at {FULL_LISTING_PATH}).",
+        "- read_local_file(path*, start_line, end_line): Read numbered lines from a local file.",
+        "- grep_local_file(path*, query*, max_matches): Search lines in a local file.",
+        "- write_local_file(path*, content*, mode): Write ('overwrite' or 'append') text to a local file.",
+        "- patch_local_file(path*, old_text*, new_text*): Replace an exact unique text block in a file.",
+    ]
     for tool in getattr(tools_response, "tools", []) or []:
         desc = (tool.description or "").splitlines()[0]
         props = list(((getattr(tool, "inputSchema", {}) or {}).get("properties") or {}).keys())
         required = set((getattr(tool, "inputSchema", {}) or {}).get("required") or [])
         args_sig = ", ".join(f"{k}{'*' if k in required else ''}" for k in props)
         lines.append(f"- {tool.name}({args_sig}): {desc}")
-    lines.append(f"- list_local_files(path, max_depth): List files/folders (capped preview; full list at {FULL_LISTING_PATH}).")
-    lines.append("- read_local_file(path*, start_line, end_line): Read numbered lines from a local file.")
-    lines.append("- gre0_local_file(path*, start_line, end_line): Read numbered lines from a local file.")
-    lines.append("- write_local_file(path*, content*, mode): Write ('overwrite' or 'append') text to a local file.")
-    lines.append("- patch_local_file(path*, old_text*, new_text*): Replace an exact unique text block in a file.")
-    desc = (tool.description or "").splitlines()[0][:60]
-
-
     return "\n".join(lines)
 
 
+async def _spinner(label: str = "Working", stop_event: asyncio.Event = None):
+    frames = ("", ".", "..", "...")
+    idx = 0
+    while stop_event and not stop_event.is_set():
+        print(f"\r{label}{frames[idx % len(frames)]:<3}", end="", flush=True)
+        idx += 1
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=0.4)
+        except asyncio.TimeoutError:
+            pass
+    # Clear the spinner line cleanly
+    print("\r" + " " * (len(label) + 4) + "\r", end="", flush=True)
+
+
 async def stream_response(client, payload):
-    full_content, final_message = "", {}
-    async with client.stream("POST", OLLAMA_URL, json=payload, timeout=300.0) as response:
-        if response.status_code != 200:
-            print(f"\nServer Error ({response.status_code})")
-            return "", None
-        async for line in response.aiter_lines():
-            if not line.strip():
-                continue
-            chunk = json.loads(line)
-            msg = chunk.get("message", {})
-            c = msg.get("content", "")
-            if c:
-                if not full_content:
-                    print("\nQwen: ", end="", flush=True)
-                print(c, end="", flush=True)
-                full_content += c
-            if chunk.get("done"):
-                final_message = dict(msg)
-                final_message["content"] = full_content
-                for k in ("done_reason", "prompt_eval_count", "eval_count"):
-                    if k in chunk:
-                        final_message[k] = chunk[k]
-                print()
+    full_content, thinking_buf, final_message = "", "", {}
+    stop_evt = asyncio.Event()
+    spin_task = asyncio.create_task(_spinner("Thinking", stop_evt))
+    printed_think = False
+    printed_reply = False
+    last_spill = 0
+    try:
+        async with client.stream("POST", OLLAMA_URL, json=payload, timeout=500.0) as response:
+            if response.status_code != 200:
+                stop_evt.set()
+                await spin_task
+                print(f"\nServer Error ({response.status_code})")
+                return "", None
+            async for line in response.aiter_lines():
+                if not line.strip():
+                    continue
+                chunk = json.loads(line)
+                msg = chunk.get("message", {})
+                t = msg.get("thinking", "")
+                c = msg.get("content", "")
+                if t:
+                    if not printed_think:
+                        stop_evt.set()
+                        await spin_task
+                        print("\n[Thinking] ", end="", flush=True)
+                        printed_think = True
+                    print(t, end="", flush=True)
+                    thinking_buf += t
+                    if len(thinking_buf) - last_spill >= 1200:
+                        save_think_checkpoint(payload["messages"][-1].get("content", ""), thinking_buf, "stream_spill")
+                        last_spill = len(thinking_buf)
+                if c:
+                    if not printed_reply:
+                        if not stop_evt.is_set():
+                            stop_evt.set()
+                            await spin_task
+                        print("\nQwen: ", end="", flush=True)
+                        printed_reply = True
+                    print(c, end="", flush=True)
+                    full_content += c
+                if chunk.get("done"):
+                    final_message = dict(msg)
+                    final_message["content"] = full_content
+                    final_message["thinking"] = thinking_buf
+                    for k in ("done_reason", "prompt_eval_count", "eval_count"):
+                        if k in chunk:
+                            final_message[k] = chunk[k]
+                    print()
+    finally:
+        if not stop_evt.is_set():
+            stop_evt.set()
+            await spin_task
     return full_content, final_message
 
 
@@ -477,33 +597,43 @@ async def route_tool(client, user_input, tool_index, step_history=None):
     router_sys = (
         "Agent=user. Select NEXT single tool or return {\"tool\": null} when done. "
         "Output JSON only: {\"tool\": \"name\", \"args\": {}} or {\"tool\": null}. "
-        "READ BEFORE WRITE: never call write/diary tools before inspecting files/state. "
-        "Prefer targeted search over full reads. "
-        f"Root={DEFAULT_BROWSE_ROOT}, Palace={PALACE_PATH}."
+        "PRIORITY: For files, folders, paths, code, or edits, ONLY use "
+        "list_local_files, read_local_file, grep_local_file, write_local_file, or patch_local_file. "
+        "Do NOT call mempalace_* or KG tools unless the user explicitly asks about memory, diary, notes, or status. "
+        "READ BEFORE WRITE: inspect files before editing or writing. "
+        f"DefaultRoot={DEFAULT_BROWSE_ROOT} (do not browse {PALACE_PATH} unless asked)."
     )
     router_messages = [
         {"role": "system", "content": router_sys},
         {"role": "user", "content": f"Tools:\n{tool_index}{history_block}\nRequest: {user_input}"},
     ]
-    resp = await client.post(
-        OLLAMA_URL,
-        json={
-            "model": MODEL_NAME,
-            "messages": router_messages,
-            "stream": False,
-            "think": False,
-            "keep_alive": keep_alive,
-            "format": "json",
-            "options": {
-                "num_ctx": num_ctx,
-                "num_batch": num_batch,
-                "num_predict": 400,
-                "temperature": 0.1,
-                "top_p": top_p,
+
+    stop_evt = asyncio.Event()
+    spin_task = asyncio.create_task(_spinner("Routing", stop_evt))
+    try:
+        resp = await client.post(
+            OLLAMA_URL,
+            json={
+                "model": MODEL_NAME,
+                "messages": router_messages,
+                "stream": False,
+                "think": False,
+                "keep_alive": keep_alive,
+                "format": "json",
+                "options": {
+                    "num_ctx": num_ctx,
+                    "num_batch": num_batch,
+                    "num_predict": 400,
+                    "temperature": 0.1,
+                    "top_p": top_p,
+                },
             },
-        },
-        timeout=500.0,
-    )
+            timeout=500.0,
+        )
+    finally:
+        stop_evt.set()
+        await spin_task
+
     content = resp.json().get("message", {}).get("content", "").strip()
     try:
         parsed = json.loads(content.replace("```json", "").replace("```", "").strip())
@@ -528,27 +658,71 @@ async def main():
             tools_response = await session.list_tools()
             valid_mcp_names = {t.name for t in getattr(tools_response, "tools", []) or []}
             tool_index = build_tool_index(tools_response)
-            system_content = (
-                "You are the Synapse Bridge Agent using MemPalace (3072-token active cap). "
-                "Always use agent_name='user'. Treat [SESSION_COMPLETED] entries as historical reference only; never auto-repeat completed sessions. "
-                "Record verified facts, completed steps, and remaining steps in checkpoints. Use scratch_/spec_/master_ topics when paging multi-step work. "
-                f"Never use /root/; root={DEFAULT_BROWSE_ROOT}, palace={PALACE_PATH}."
+            tool_names_summary = ", ".join(
+                list(LOCAL_FS_TOOLS) + sorted(valid_mcp_names)
             )
+            system_content = (
+                "You are the SynapseBridge agent backed by local filesystem tools and MemPalace, "
+                "a local-first, structured AI agent memory system. "
+                f"Available tools (executed by the bridge, not directly in prose): {tool_names_summary}. "
+                f"Use agent_name='user'; keep file and system work inside {DEFAULT_BROWSE_ROOT} "
+                f"and palace work inside {PALACE_PATH}. "
+                "Treat [SESSION_COMPLETED] diary entries as history, not tasks to repeat. "
+                "Record verified facts, completed steps, and remaining items in checkpoints "
+                "(scratch_/spec_/master_ topics). Answer only from tool results and verified context."
+            )
+            fs_system = (
+                f"You are the SynapseBridge file assistant working inside {DEFAULT_BROWSE_ROOT} and its subdirectories. "
+                "Answer concisely using only the provided local file tool results. "
+                "Do not output MemPalace status reports or diary entries."
+            )
+            fs_audit_system = (
+                f"{fs_system}\n"
+                "Target layout (reference only):\n"
+                "- Shared host path: ~/storage/shared/SynapseBridge\n"
+                f"- Bridge root (DEFAULT_BROWSE_ROOT): {DEFAULT_BROWSE_ROOT}\n"
+                "- Guest venv: ~/SynapseBridge_Root/venv\n"
+                "Rules:\n"
+                f"1. Start with list_local_files(path=\"{DEFAULT_BROWSE_ROOT}\") or the requested subfolder inside it. "
+                f"Never guess outside {DEFAULT_BROWSE_ROOT}.\n"
+                "2. Use ONLY LOCAL_FS_TOOLS (list_local_files, read_local_file, grep_local_file, write_local_file, patch_local_file).\n"
+                f"3. If the target is missing, do at most one retry inside {DEFAULT_BROWSE_ROOT}, then stop.\n"
+                "4. Reply ONLY with:\n"
+                "   - Target path checked\n"
+                "   - Exact matching/missing items from tool output\n"
+                "   - One-line root cause if mismatched"
+            )
+
+            base_system_content = system_content
             if AUTOLOAD_ON_START:
-                loaded_ctx = await autoload_mempalace(session, valid_mcp_names)
+                loaded_ctx = await autoload_mempalace(
+                    session,
+                    valid_mcp_names,
+                    skip_diary=NEW_SESSION_ON_START,
+                )
                 if loaded_ctx:
-                    system_content += f"\n\n[AUTLOADED CONTEXT — Reference Only]\n{loaded_ctx}"
+                    system_content += f"\n\n[AUTOLOADED CONTEXT — Reference Only]\n{loaded_ctx}"
             messages = [{"role": "system", "content": system_content}]
-            print("\n--- Chat Session Started (Type 'exit' to quit) ---")
+            print("\n--- Chat Session Started (Type an opening prompt to resume previous session / type 'exit' to exit the chat and save the session / type 'new session' to skip diary and start a new session) ---")
+            first_turn = True
             try:
                 while True:
                     user_input = input("\nYou: ")
+                    if first_turn and is_new_session_prompt(user_input):
+                        system_content = base_system_content
+                        messages = [{"role": "system", "content": system_content}]
+                        first_turn = False
+                        print("Starting fresh session (recent diary skipped).")
+                        continue
+                    first_turn = False
                     if user_input.strip().lower() == "exit":
                         break
                     if not user_input.strip():
                         continue
                     turn_start_idx = len(messages)
                     messages.append({"role": "user", "content": user_input})
+                    active_mode = classify_intent(user_input)
+                    scoped_tool_index = filter_tool_index(tool_index, active_mode)
                     async with httpx.AsyncClient() as client:
                         try:
                             step_history = []
@@ -557,9 +731,25 @@ async def main():
                                     if should_precompact(messages):
                                         await autosave_checkpoint(session, valid_mcp_names, messages, reason="precompact")
                                         _, messages = build_compact_summary(messages, keep_last=2)
-                                    tool_name, tool_args = await route_tool(client, user_input, tool_index, step_history=step_history)
+                                    tool_name, tool_args = await route_tool(client, user_input, scoped_tool_index, step_history=step_history)
                                     if not tool_name or any(h["tool"] == tool_name and h["args"] == tool_args for h in step_history):
                                         break
+                                    if active_mode == "fs" and tool_name not in LOCAL_FS_TOOLS:
+                                        step_history.append({
+                                            "tool": tool_name,
+                                            "args": tool_args,
+                                            "result": "Blocked: this is a filesystem request. Use list_local_files, read_local_file, grep_local_file, write_local_file, or patch_local_file.",
+                                        })
+                                        continue
+                                    if tool_name in {"write_local_file", "patch_local_file"} and not any(
+                                        h["tool"] in {"list_local_files", "read_local_file", "grep_local_file"} for h in step_history
+                                    ):
+                                        step_history.append({
+                                            "tool": tool_name,
+                                            "args": tool_args,
+                                            "result": "Blocked: read or inspect the file/directory before writing or patching.",
+                                        })
+                                        continue
                                     if tool_name == "list_local_files":
                                         tool_text = list_local_files(path=tool_args.get("path"), max_depth=tool_args.get("max_depth", 2))
                                     elif tool_name == "read_local_file":
@@ -575,9 +765,16 @@ async def main():
                                             mode=tool_args.get("mode", "overwrite"),
                                         )
                                     elif tool_name == "patch_local_file":
-                                        tool_text = patch_local_file(path=tool_args.get("path"),
-                                        old_text=tool_args.get("old_text"),
-                                        new_text=tool_args.get("new_text"),
+                                        tool_text = patch_local_file(
+                                            path=tool_args.get("path"),
+                                            old_text=tool_args.get("old_text"),
+                                            new_text=tool_args.get("new_text"),
+                                        )
+                                    elif tool_name == "grep_local_file":
+                                        tool_text = grep_local_file(
+                                            path=tool_args.get("path"),
+                                            query=tool_args.get("query"),
+                                            max_matches=tool_args.get("max_matches", 20),
                                         )
                                     elif tool_name in valid_mcp_names:
                                         tool_text = extract_tool_text(await session.call_tool(name=tool_name, arguments=tool_args)) or "OK"
@@ -608,9 +805,14 @@ async def main():
                             if should_precompact(messages):
                                 await autosave_checkpoint(session, valid_mcp_names, messages, reason="precompact")
                                 _, messages = build_compact_summary(messages, keep_last=2)
+                            if active_mode == "fs":
+                                active_fs_sys = fs_audit_system if is_fs_audit_request(user_input) else fs_system
+                                send_messages = [{"role": "system", "content": active_fs_sys}] + messages[1:]
+                            else:
+                                send_messages = messages
                             reply, final_msg = await stream_response(client, {
                                 "model": MODEL_NAME,
-                                "messages": messages,
+                                "messages": send_messages,
                                 "stream": stream,
                                 "think": think,
                                 "keep_alive": keep_alive,
@@ -622,6 +824,58 @@ async def main():
                                     "top_p": top_p,
                                 },
                             })
+                            hops = 0
+                            while (
+                                final_msg
+                                and final_msg.get("done_reason") == "length"
+                                and not (reply and reply.strip())
+                                and hops < THINK_RESUME_HOPS
+                            ):
+                                hops += 1
+                                tail = save_think_checkpoint(
+                                    user_input,
+                                    final_msg.get("thinking", ""),
+                                    f"length_hop_{hops}",
+                                )
+                                if "mempalace_diary_write" in valid_mcp_names and tail:
+                                    try:
+                                        await session.call_tool(
+                                            name="mempalace_diary_write",
+                                            arguments=normalize_diary_write_args(
+                                                {
+                                                    "agent_name": "user",
+                                                    "topic": "scratch_think_checkpoint",
+                                                    "entry": f"[hop {hops}] {tail}",
+                                                },
+                                                fallback_text=user_input,
+                                            ),
+                                        )
+                                    except Exception:
+                                        pass
+                                resume_msgs = send_messages + [
+                                    {
+                                        "role": "user",
+                                        "content": (
+                                            "Your previous reasoning hit the token limit before answering.\n"
+                                            f"Checkpoint tail:\n{tail}\n\n"
+                                            "Output the concise final answer now."
+                                        ),
+                                    }
+                                ]
+                                reply, final_msg = await stream_response(client, {
+                                    "model": MODEL_NAME,
+                                    "messages": resume_msgs,
+                                    "stream": stream,
+                                    "think": think,
+                                    "keep_alive": keep_alive,
+                                    "options": {
+                                        "num_ctx": num_ctx,
+                                        "num_batch": num_batch,
+                                        "num_predict": num_predict,
+                                        "temperature": temperature,
+                                        "top_p": top_p,
+                                    },
+                                })
                             if final_msg and "prompt_eval_count" in final_msg:
                                 print(f"Tokens — prompt: {final_msg['prompt_eval_count']}/{num_ctx}, eval: {final_msg.get('eval_count', '?')}")
                             del messages[turn_start_idx:]
