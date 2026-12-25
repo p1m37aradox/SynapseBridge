@@ -18,7 +18,7 @@ from mcp.client.stdio import stdio_client, StdioServerParameters
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 ##MODEL_NAME = "qwen3.5:2b"
-MODEL_NAME = "qwen3.5:2b"
+MODEL_NAME = "turintech/qwen3.5-2b-artemis:q5_k_m"
 MAX_TOOL_STEPS = 100
 DEFAULT_BROWSE_ROOT = "/mnt/SynapseBridge" if os.path.isdir("/mnt/SynapseBridge") else os.getcwd()
 PALACE_PATH = os.environ.get("MEMPALACE_PALACE", "/mnt/SynapseBridge/palace")
@@ -272,6 +272,70 @@ def extract_tool_text(tool_result) -> str:
             return "\n".join(getattr(item, "text", str(item)) for item in tool_result.content)
         return getattr(tool_result.content, "text", str(tool_result.content))
     return ""
+
+
+def summarize_fs_step_for_diary(step: dict) -> str:
+    tool = step.get("tool", "unknown")
+    args = step.get("args", {}) or {}
+    result = str(step.get("result", "")).strip()
+    path = args.get("path") or DEFAULT_BROWSE_ROOT
+
+    if result.startswith("Blocked:"):
+        return f"{tool}({path}) -> BLOCKED"
+
+    # Compact metadata digest so reads establish a baseline without bloating MemPalace
+    try:
+        parsed = json.loads(result)
+        if isinstance(parsed, dict):
+            if "error" in parsed:
+                return f"{tool}({path}) -> ERROR: {str(parsed['error'])[:80]}"
+            if tool == "list_local_files":
+                total = parsed.get("total_count", "?")
+                trunc = " (truncated)" if parsed.get("truncated") else ""
+                return f"{tool}({parsed.get('root', path)}) -> {total} entries{trunc}"
+            if tool == "grep_local_file":
+                hits = len(parsed.get("matches", []) or [])
+                return f"{tool}({path}, q={args.get('query', '')!r}) -> {hits} matches"
+            if tool == "write_local_file":
+                return f"{tool}({parsed.get('path', path)}, mode={parsed.get('mode', args.get('mode', 'overwrite'))}) -> {parsed.get('status', 'ok')} ({parsed.get('bytes_written', '?')}B)"
+            if tool == "patch_local_file":
+                return f"{tool}({parsed.get('path', path)}) -> {parsed.get('status', 'ok')} (patched={parsed.get('patched', False)})"
+    except Exception:
+        pass
+
+    if tool == "read_local_file":
+        first_line = result.splitlines()[0] if result else ""
+        return f"{tool}({path}, {args.get('start_line', 1)}-{args.get('end_line', 200)}) -> {first_line[:100]}"
+
+    return f"{tool}({path}) -> {result.splitlines()[0][:100] if result else 'OK'}"
+
+
+async def log_fs_actions_to_mempalace(
+    session: ClientSession,
+    valid_mcp_names: set,
+    step_history: list,
+    user_input: str,
+):
+    if "mempalace_diary_write" not in valid_mcp_names:
+        return
+    fs_steps = [h for h in step_history if h.get("tool") in LOCAL_FS_TOOLS]
+    if not fs_steps:
+        return
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    digest_lines = [summarize_fs_step_for_diary(s) for s in fs_steps]
+    entry = f"[FS_ACTION | {ts}] req={user_input.strip()[:120]} || " + " | ".join(digest_lines)
+    entry = entry[:1200]
+    try:
+        await session.call_tool(
+            name="mempalace_diary_write",
+            arguments=normalize_diary_write_args(
+                {"agent_name": "user", "topic": "fs_action", "entry": entry},
+                fallback_text=entry,
+            ),
+        )
+        print(f"Logged {len(fs_steps)} FS step(s) to MemPalace diary (topic=fs_action).")
+    except Exception as e:
+        print(f"FS diary log failed: {e}")
 
 
 async def autoload_mempalace(session: ClientSession, valid_mcp_names: set, skip_diary: bool = False) -> str:
@@ -528,7 +592,6 @@ async def _spinner(label: str = "Working", stop_event: asyncio.Event = None):
             await asyncio.wait_for(stop_event.wait(), timeout=0.4)
         except asyncio.TimeoutError:
             pass
-    # Clear the spinner line cleanly
     print("\r" + " " * (len(label) + 4) + "\r", end="", flush=True)
 
 
@@ -536,7 +599,6 @@ async def stream_response(client, payload):
     full_content, thinking_buf, final_message = "", "", {}
     stop_evt = asyncio.Event()
     spin_task = asyncio.create_task(_spinner("Thinking", stop_evt))
-    printed_think = False
     printed_reply = False
     last_spill = 0
     try:
@@ -562,7 +624,6 @@ async def stream_response(client, payload):
                             "stream_spill",
                         )
                         last_spill = len(thinking_buf)
-
                 if c:
                     if not printed_reply:
                         if not stop_evt.is_set():
@@ -601,6 +662,7 @@ async def route_tool(client, user_input, tool_index, step_history=None):
         "Do NOT call mempalace_* or KG tools unless the user explicitly asks about memory, diary, notes, or status. "
         "READ BEFORE WRITE: inspect files before editing or writing. "
         f"DefaultRoot={DEFAULT_BROWSE_ROOT} (do not browse {PALACE_PATH} unless asked)."
+        "Do not simulated answers unless asked"
     )
     router_messages = [
         {"role": "system", "content": router_sys},
@@ -663,17 +725,24 @@ async def main():
             system_content = (
                 "You are the SynapseBridge agent backed by local filesystem tools and MemPalace, "
                 "a local-first, structured AI agent memory system. "
+                "Do not simulated answers unless asked"
                 f"Available tools (executed by the bridge, not directly in prose): {tool_names_summary}. "
                 f"Use agent_name='user'; keep file and system work inside {DEFAULT_BROWSE_ROOT} "
                 f"and palace work inside {PALACE_PATH}. "
+                "Hard boundary: use ONLY LOCAL_FS_TOOLS for filesystem tasks and ONLY mempalace_* tools for memory; "
+                "never use FS tools to modify MemPalace, and never use MemPalace tools for filesystem operations. "
+                "The bridge automatically logs every FS action (reads, listings, greps, writes, patches) to MemPalace after the FS step. "
                 "Treat [SESSION_COMPLETED] diary entries as history, not tasks to repeat. "
                 "Record verified facts, completed steps, and remaining items in checkpoints "
-                "(scratch_/spec_/master_ topics). Answer only from tool results and verified context."
+                "(scratch_/spec_/master_ topics). "
+                "Keep reasoning brief so you always emit a clear final reply, and answer only from tool results and verified context."
             )
             fs_system = (
                 f"You are the SynapseBridge file assistant working inside {DEFAULT_BROWSE_ROOT} and its subdirectories. "
-                "Answer concisely using only the provided local file tool results. "
-                "Do not output MemPalace status reports or diary entries."
+                "Do not simulated answers unless asked"
+                "Use ONLY LOCAL_FS_TOOLS for file work; never use FS tools for MemPalace modifications and never output MemPalace status or diary dumps. "
+                "The bridge automatically logs FS actions (including reads) to MemPalace separately. "
+                "Keep reasoning brief and answer concisely using only the provided local file tool results."
             )
             fs_audit_system = (
                 f"{fs_system}\n"
@@ -685,11 +754,12 @@ async def main():
                 f"1. Start with list_local_files(path=\"{DEFAULT_BROWSE_ROOT}\") or the requested subfolder inside it. "
                 f"Never guess outside {DEFAULT_BROWSE_ROOT}.\n"
                 "2. Use ONLY LOCAL_FS_TOOLS (list_local_files, read_local_file, grep_local_file, write_local_file, patch_local_file).\n"
-                f"3. If the target is missing, do at most one retry inside {DEFAULT_BROWSE_ROOT}, then stop.\n"
+                f"3. If the target is missing, do at most one retry inside {DEFAULT_BROWSE_ROOT} to locate within possible subdirectories, then stop.\n"
                 "4. Reply ONLY with:\n"
                 "   - Target path checked\n"
                 "   - Exact matching/missing items from tool output\n"
                 "   - One-line root cause if mismatched"
+                "Do not simulated answers unless asked"
             )
 
             base_system_content = system_content
@@ -702,7 +772,7 @@ async def main():
                 if loaded_ctx:
                     system_content += f"\n\n[AUTOLOADED CONTEXT — Reference Only]\n{loaded_ctx}"
             messages = [{"role": "system", "content": system_content}]
-            print("\n--- Chat Session Started (Type an opening prompt to resume previous session / type 'exit' to exit the chat and save the session / type 'new session' to skip diary and start a new session) ---")
+            print("\n--- Chat Session Started (Type an opening prompt to begin session / type 'exit' to exit the chat and save the session / type 'new session' to skip diary and start a new session) ---")
             first_turn = True
             try:
                 while True:
@@ -797,6 +867,7 @@ async def main():
 
                                     step_history.append({"tool": tool_name, "args": tool_args, "result": tool_text})
                                 if step_history:
+                                    await log_fs_actions_to_mempalace(session, valid_mcp_names, step_history, user_input)
                                     before_tok = estimate_messages_tokens(messages)
                                     combined = "\n\n".join(f"Step {i+1} `{h['tool']}`:\n{h['result']}" for i, h in enumerate(step_history))
                                     messages.append({"role": "user", "content": f"Tool results:\n{combined}\nAnswer accurately using only these results."})
