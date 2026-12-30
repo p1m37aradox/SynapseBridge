@@ -334,6 +334,8 @@ START
 ```bash
 synapse
 ```
+## Tell the model to read ONBOARDING.md, then you may begin interactions with the model.
+
 To exit navigate with the NEXT or PREV buttons to the EXIT window in the UI.
 
 **Standard UI**<br>
@@ -365,6 +367,7 @@ sb-venv-activate
 ollama serve &
 
 ```
+## Tell the model to read ONBOARDING.md, then you may begin interactions with the model.
 
 Standard UI- After initial install is complete, to restore environment:
 * re open 3 terminals
