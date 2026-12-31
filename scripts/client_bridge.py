@@ -17,8 +17,8 @@ from mcp import ClientSession
 from mcp.client.stdio import stdio_client, StdioServerParameters
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
-##MODEL_NAME = "qwen3.5:2b"
-MODEL_NAME = "turintech/qwen3.5-2b-artemis:q5_k_m"
+MODEL_NAME = "qwen3.5:2b"
+##MODEL_NAME = "turintech/qwen3.5-2b-artemis:q5_k_m"
 MAX_TOOL_STEPS = 100
 DEFAULT_BROWSE_ROOT = "/mnt/SynapseBridge" if os.path.isdir("/mnt/SynapseBridge") else os.getcwd()
 PALACE_PATH = os.environ.get("MEMPALACE_PALACE", "/mnt/SynapseBridge/palace")
